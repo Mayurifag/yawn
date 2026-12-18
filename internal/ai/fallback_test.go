@@ -40,7 +40,7 @@ func (s contextStream) Collect(func(string)) (string, error) {
 }
 
 func (s testStream) Collect(onChunk func(string)) (string, error) {
-	if s.text != "" {
+	if s.text != "" && onChunk != nil {
 		onChunk(s.text)
 	}
 	return s.text, s.err
@@ -170,4 +170,18 @@ func TestNoFallbackAfterPartialOutput(t *testing.T) {
 	_, err = stream.Collect(func(string) {})
 
 	assert.ErrorIs(t, err, primaryErr)
+}
+
+func TestFallbackDiscardsUnshownPartialProposal(t *testing.T) {
+	client := fallbackClient{
+		primary: testClient{stream: testStream{text: `{"groups":[`, err: errors.New("stream interrupted")}},
+		fallback: func() (Client, error) {
+			return testClient{stream: testStream{text: "complete proposal"}}, nil
+		},
+	}
+	stream, err := client.GenerateCommitMessageStream(t.Context(), "", "")
+	require.NoError(t, err)
+	text, err := stream.Collect(nil)
+	require.NoError(t, err)
+	require.Equal(t, "complete proposal", text)
 }

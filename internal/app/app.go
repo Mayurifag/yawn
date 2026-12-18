@@ -14,14 +14,12 @@ import (
 type App struct {
 	Config    config.Config
 	GitClient git.GitClient
-	Pusher    git.PushProvider
 }
 
 func NewApp(cfg config.Config, gitClient git.GitClient) *App {
 	return &App{
 		Config:    cfg,
 		GitClient: gitClient,
-		Pusher:    git.NewPusher(gitClient),
 	}
 }
 
@@ -36,7 +34,7 @@ func isRetryableNetworkErr(err error) bool {
 	}
 	var gitErr *git.GitError
 	if errors.As(err, &gitErr) {
-		if git.IsAuthError(gitErr.Output) {
+		if gitErr.Command != "git push" || git.IsAuthError(gitErr.Output) {
 			return false
 		}
 		return !containsAny(gitErr.Output, "non-fast-forward", "rejected", "fatal: refusing")
@@ -74,116 +72,126 @@ func (a *App) ensureAPIKey() error {
 	return nil
 }
 
-func (a *App) ensureStagedChanges() error {
+func (a *App) prepareChanges() (bool, error) {
 	hasStaged, err := a.GitClient.HasStagedChanges()
 	if err != nil {
-		return fmt.Errorf("failed to check for staged changes: %w", err)
+		return false, err
 	}
-
-	hasUnstaged, err := a.GitClient.HasUnstagedChanges()
-	if err != nil {
-		return fmt.Errorf("failed to check for unstaged changes: %w", err)
+	if hasStaged {
+		return true, a.ensureAPIKey()
 	}
-
-	if !hasStaged && !hasUnstaged {
-		return fmt.Errorf("you have no changes to commit")
+	status, err := a.GitClient.GetStatusShort()
+	if err != nil || status == "" {
+		return false, err
 	}
-
-	shouldStage := false
-	if hasUnstaged {
-		if a.Config.AutoStage {
-			ui.PrintInfo(fmt.Sprintf("Auto-staging changes (enabled via %s)...", a.Config.GetConfigSource("AutoStage")))
-			shouldStage = true
-		} else if !hasStaged {
-			if !ui.AskYesNo("You have unstaged changes. Would you like to stage them?", true) {
-				return fmt.Errorf("staging required to proceed")
-			}
-			shouldStage = true
-		}
+	if err := a.ensureAPIKey(); err != nil {
+		return false, err
 	}
-
-	if shouldStage {
-		if err := a.GitClient.StageChanges(); err != nil {
-			return fmt.Errorf("failed to stage changes: %w", err)
-		}
-		ui.PrintSuccess("Successfully staged changes.")
+	if a.Config.AutoStage {
+		ui.PrintInfo(fmt.Sprintf("Auto-staging changes (enabled via %s)...", a.Config.GetConfigSource("AutoStage")))
+	} else if !ui.AskYesNo("You have unstaged changes. Would you like to stage them?", true) {
+		return false, fmt.Errorf("staging required to proceed")
 	}
-
-	return nil
+	if staged, err := a.GitClient.HasStagedChanges(); err != nil || staged {
+		return staged, err
+	}
+	if err := a.GitClient.StageChanges(); err != nil {
+		return false, err
+	}
+	ui.PrintSuccess("Successfully staged changes.")
+	return true, nil
 }
 
 func (a *App) generateAndCommitChanges(ctx context.Context) error {
-	diff, err := a.GitClient.GetDiff()
+	snapshot, err := a.GitClient.SnapshotStaged()
 	if err != nil {
-		return fmt.Errorf("failed to get staged changes: %w", err)
+		return fmt.Errorf("inspecting staged changes: %w", err)
 	}
-	if diff == "" {
+	diff, err := a.GitClient.StagedDiff("")
+	if err != nil {
+		return fmt.Errorf("getting staged changes: %w", err)
+	}
+	if diff.Text == "" || len(snapshot.Paths) == 0 {
 		return fmt.Errorf("no staged changes to commit")
 	}
+	if err := a.GitClient.CheckStagedSnapshot(snapshot); err != nil {
+		return err
+	}
+	ui.PrintPreGenerationInfo(snapshot.BranchName(), diff.Additions, diff.Deletions, a.Config.GetModelLabel())
+	if err := a.commitSnapshot(ctx, snapshot, diff.Text); err != nil {
+		return err
+	}
+	return a.pushCommitted(snapshot, false)
+}
 
+func (a *App) commitSnapshot(ctx context.Context, snapshot git.StagedSnapshot, diff string) error {
 	aiClient, err := a.newAIClient()
 	if err != nil {
 		return fmt.Errorf("failed to create AI client: %w", err)
 	}
 
-	branchName, additions, deletions := a.gatherCommitInfo()
-	ui.PrintPreGenerationInfo(branchName, additions, deletions, a.Config.GetModelLabel())
-
-	message, err := a.generateCommitMessageAndStream(ctx, aiClient, a.Config.Prompt, diff)
+	groups, err := a.chooseGroups(ctx, aiClient, snapshot, diff)
 	if err != nil {
 		return err
 	}
-
+	if len(groups) > 1 {
+		done, err := a.GitClient.CommitGroups(ctx, snapshot, groups)
+		if err == nil {
+			ui.PrintSuccess(fmt.Sprintf("Successfully created %d commits.", done))
+			return nil
+		}
+		if err := a.handleSplitFailure(snapshot, done, err); err != nil {
+			return err
+		}
+	}
+	var message string
+	if len(groups) == 1 {
+		message = groups[0].Message
+	} else {
+		message, err = a.generate(ctx, aiClient, commitMessage, diff)
+		if err != nil {
+			return err
+		}
+	}
+	if err := a.GitClient.CheckStagedSnapshot(snapshot); err != nil {
+		return fmt.Errorf("not committing: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := a.GitClient.Commit(message); err != nil {
-		return fmt.Errorf("failed to commit changes: %w", err)
+		return err
 	}
 	ui.PrintSuccess("Successfully committed changes.")
 
-	return nil
+	return ctx.Err()
 }
 
-func (a *App) gatherCommitInfo() (branchName string, additions int, deletions int) {
-	branchName, err := a.GitClient.GetCurrentBranch()
-	if err != nil {
-		branchName = "unknown"
+func printLinks(links git.PushResult) {
+	if links.RepoLink != "" {
+		ui.PrintRepoLink("View repository:", links.RepoLink)
 	}
-	additions, deletions, _ = a.GitClient.GetDiffNumStatSummary()
-	return
-}
-
-func printLinks(repoLink, prLink, suggestPRLink string) {
-	if repoLink != "" {
-		ui.PrintRepoLink("View repository:", repoLink)
-	}
-	if prLink != "" {
-		ui.PrintRepoLink("View pull request:", prLink)
-	} else if suggestPRLink != "" {
-		ui.PrintRepoLink("Create pull request:", suggestPRLink)
+	if links.PRLink != "" {
+		ui.PrintRepoLink("View pull request:", links.PRLink)
+	} else if links.SuggestPRLink != "" {
+		ui.PrintRepoLink("Create pull request:", links.SuggestPRLink)
 	}
 }
 
 func (a *App) Run(ctx context.Context) error {
-	if err := a.ensureSSHRemote(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	hasChanges, err := a.GitClient.HasAnyChanges()
+	if _, err := a.ensureSSHRemote(); err != nil {
+		return err
+	}
+	hasChanges, err := a.prepareChanges()
 	if err != nil {
-		return fmt.Errorf("failed to check for changes: %w", err)
+		return err
 	}
 	if !hasChanges {
 		return a.handleUnpushedCommits()
 	}
-	if err := a.ensureAPIKey(); err != nil {
-		return err
-	}
 
-	if err := a.ensureStagedChanges(); err != nil {
-		return err
-	}
-
-	if err := a.generateAndCommitChanges(ctx); err != nil {
-		return err
-	}
-
-	return a.handlePushOperation()
+	return a.generateAndCommitChanges(ctx)
 }

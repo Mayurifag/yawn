@@ -38,7 +38,8 @@ func GenerateConfigContent() []byte {
 	buf.WriteString("# fallback_provider = \"opencode_cli\"\n\n")
 
 	fmt.Fprintf(&buf, "# request_timeout_seconds = %d # Timeout per provider attempt\n", DefaultTimeoutSecs)
-	fmt.Fprintf(&buf, "# auto_stage = %v\n", DefaultAutoStage)
+	fmt.Fprintf(&buf, "# auto_stage = %v # Stage only when nothing is already staged\n", DefaultAutoStage)
+	fmt.Fprintf(&buf, "# auto_split = %v # Accept separate commits for unrelated files without prompting\n", DefaultAutoSplit)
 	fmt.Fprintf(&buf, "# auto_push = %v\n", DefaultAutoPush)
 	fmt.Fprintf(&buf, "# push_command = %q\n", DefaultPushCommand)
 	fmt.Fprintf(&buf, "# wait_for_ssh_keys = %v\n", DefaultWaitForSSHKeys)
@@ -98,7 +99,6 @@ func updateExistingConfigContent(existingContent []byte, provider, apiKey string
 	if _, err := toml.Decode(string(existingContent), &expected); err != nil {
 		return nil, fmt.Errorf("failed to parse existing config: %w", err)
 	}
-	expected["main_provider"] = provider
 	if expected["providers"] == nil {
 		expected["providers"] = map[string]any{}
 	}
@@ -115,26 +115,12 @@ func updateExistingConfigContent(existingContent []byte, provider, apiKey string
 	}
 	providerValues["api_key"] = apiKey
 
-	content := updateConfigKeyContent(existingContent, "main_provider", provider)
-	content = updateProviderConfigKeyContent(content, provider, "api_key", apiKey)
+	content := updateProviderConfigKeyContent(existingContent, provider, "api_key", apiKey)
 	var updated map[string]any
 	if _, err := toml.Decode(string(content), &updated); err != nil || !reflect.DeepEqual(expected, updated) {
 		return nil, fmt.Errorf("cannot safely update this TOML layout; set providers.%s.api_key manually", provider)
 	}
 	return content, nil
-}
-
-func updateConfigKeyContent(existingContent []byte, key, value string) []byte {
-	newLine := fmt.Sprintf("%s = %q", key, value)
-	lines := strings.Split(string(existingContent), "\n")
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, key+" ") || strings.HasPrefix(trimmed, key+"=") {
-			lines[i] = newLine
-			return []byte(strings.Join(lines, "\n"))
-		}
-	}
-	return []byte(newLine + "\n" + string(existingContent))
 }
 
 func updateProviderConfigKeyContent(existingContent []byte, provider, key, value string) []byte {

@@ -38,7 +38,8 @@ configured. Reasoning output is off by default, and no output token limit is set
 | `main_provider`           | Primary AI provider. Default: `gemini`.                                                        |
 | `fallback_provider`       | Optional backup provider. Constructed lazily only after primary failure.                       |
 | `request_timeout_seconds` | Timeout per provider attempt. Default: `15`.                                                   |
-| `auto_stage`              | Stage changes without prompting.                                                               |
+| `auto_stage`              | Stage changes without prompting only when nothing is already staged.                           |
+| `auto_split`              | Accept valid multi-commit proposals without prompting. Default: `false`.                        |
 | `auto_push`               | Push after committing without prompting; divergent histories still require force-push consent. |
 | `push_command`            | Push command. Default: `git push origin HEAD`.                                                 |
 | `squash_auto_push`        | Push after squash without prompting when safe.                                                 |
@@ -79,10 +80,24 @@ With `squash_auto_push`:
 
 ## CLI Flags
 
+`yawn` groups unrelated changes into separate commits by file. Related changes use one commit. By default, you can
+review a split, edit messages, reassign files, choose one commit, or cancel. Set `auto_split = true` or
+`YAWN_AUTO_SPLIT=true` to accept valid splits automatically. Use `yawn --auto-split=false` to review a split once.
+If the proposal is invalid or Git cannot safely split the changes, yawn asks before making one commit instead.
+
+Git hooks run for each commit. Yawn pushes once after all commits succeed if `auto_push` is enabled. If a later
+commit fails, earlier commits remain local and the remaining changes stay staged.
+
+`yawn preview` prints the prompt and the filtered staged diff without contacting an AI
+provider or changing the repository. It includes redaction reasons and any truncation summary. It does not stage
+unstaged or untracked changes, even when `auto_stage` is enabled. Review its output before sharing it because ordinary
+text files and the prompt can contain sensitive data.
+
 | Flag                | Meaning                                |
 | ------------------- | -------------------------------------- |
 | `--api-key`         | Override the primary provider API key. |
-| `--auto-stage`      | Stage all changes without prompting.   |
+| `--auto-stage`      | Stage when nothing is already staged.  |
+| `--auto-split`      | Accept a split without prompting.      |
 | `--auto-push`       | Push after commit without prompting.   |
 | `--generate-config` | Print the default config template.     |
 | `--version`         | Print version information.             |

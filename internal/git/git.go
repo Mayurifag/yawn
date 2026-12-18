@@ -1,21 +1,20 @@
 package git
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
-	"strconv"
+	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 const (
 	NetworkPushTimeout = 60 * time.Second
 	PRLookupTimeout    = 10 * time.Second
+	pipeWaitDelay      = 250 * time.Millisecond
 	MaxDiffBytes       = 120000
 )
 
@@ -25,10 +24,11 @@ var (
 )
 
 type GitClient interface {
+	SnapshotStaged() (StagedSnapshot, error)
+	CheckStagedSnapshot(StagedSnapshot) error
+	CommitGroups(context.Context, StagedSnapshot, []CommitGroup) (int, error)
 	HasStagedChanges() (bool, error)
-	HasUnstagedChanges() (bool, error)
-	HasAnyChanges() (bool, error)
-	GetDiff() (string, error)
+	StagedDiff(base string) (Diff, error)
 	StageChanges() error
 	Commit(message string) error
 	AmendCommit(message string) error
@@ -37,26 +37,22 @@ type GitClient interface {
 	Push(plan *PushPlan, force bool) (string, error)
 	IsAncestor(ancestor, descendant string) (bool, error)
 	HasRemotes() (bool, error)
-	GetCurrentBranch() (string, error)
 	SetRemoteURL(remote, newURL string) error
-	GetLastCommitHash() (string, error)
-	GetDiffNumStatSummary() (additions int, deletions int, err error)
 	FindBranchBase(branch, baseRef string) (string, error)
 	FindBranchBaseRef(branch string) (string, error)
 	GetCommitCountRange(base string) (int, error)
-	GetDiffRange(base string) (string, error)
-	GetDiffCachedRange(base string) (string, error)
-	GetDiffNumStatCachedRange(base string) (additions int, deletions int, err error)
-	ResetSoft(commit string) error
+	SquashCommits(ctx context.Context, snapshot StagedSnapshot, base, message string) error
 	Stash() (string, error)
-	StashPop(stash string) error
+	RestoreStash(stash, branch string) error
 	GetStatusShort() (string, error)
-	GetDefaultBranch(remote string) (string, error)
+	RemoteHeadBranch(remote string) (string, error)
+	DefaultBranchCandidates(remote string) ([]string, error)
 	GetPullRequestURL(remoteURL, branch string) (string, error)
 }
 
 type ExecGitClient struct {
-	RepoPath string
+	RepoPath  string
+	indexFile string
 }
 
 func NewExecGitClient() (*ExecGitClient, error) {
@@ -68,25 +64,18 @@ func NewExecGitClient() (*ExecGitClient, error) {
 }
 
 func RepositoryRoot() (string, error) {
-	insideCmd := exec.Command("git", "rev-parse", "--is-inside-work-tree")
-	insideOutput, err := insideCmd.CombinedOutput()
+	out, err := exec.Command("git", "rev-parse", "--is-inside-work-tree", "--show-toplevel").Output()
 	if err != nil {
 		if _, ok := err.(*exec.ExitError); ok {
 			return "", ErrNotRepository
 		}
 		return "", fmt.Errorf("failed to check git repository: %w", err)
 	}
-	if strings.TrimSpace(string(insideOutput)) != "true" {
+	root, inside := strings.CutPrefix(string(out), "true\n")
+	if !inside {
 		return "", ErrNotRepository
 	}
-
-	cmd := exec.Command("git", "rev-parse", "--show-toplevel")
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("failed to find git repository root: %w", err)
-	}
-	return strings.TrimSpace(out.String()), nil
+	return strings.TrimSuffix(root, "\n"), nil
 }
 
 type GitError struct {
@@ -114,9 +103,17 @@ func (c *ExecGitClient) runGitCommandInput(input string, args ...string) (string
 
 func (c *ExecGitClient) runGitCommandContext(ctx context.Context, input string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
+	if ctx.Done() != nil {
+		cmd.WaitDelay = pipeWaitDelay
+	}
 	cmd.Dir = c.RepoPath
 	cmd.Env = append(os.Environ(), "GIT_PAGER=cat")
-	cmd.Stdin = strings.NewReader(input)
+	if c.indexFile != "" {
+		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+c.indexFile)
+	}
+	if input != "" {
+		cmd.Stdin = strings.NewReader(input)
+	}
 
 	output, err := cmd.Output()
 	if err != nil {
@@ -137,7 +134,7 @@ func (c *ExecGitClient) runGitCommandContext(ctx context.Context, input string, 
 }
 
 func (c *ExecGitClient) HasStagedChanges() (bool, error) {
-	_, err := c.runGitCommand("diff", "--cached", "--no-color", "--quiet")
+	_, err := c.runGitCommand(stagedDiffArgs("", "--quiet")...)
 	if err != nil {
 		if gitErr, ok := err.(*GitError); ok && gitErr.ExitCode == 1 {
 			return true, nil
@@ -145,65 +142,6 @@ func (c *ExecGitClient) HasStagedChanges() (bool, error) {
 		return false, fmt.Errorf("failed to check for staged changes: %w", err)
 	}
 	return false, nil
-}
-
-func (c *ExecGitClient) HasUnstagedChanges() (bool, error) {
-	_, err := c.runGitCommand("diff", "--no-color", "--quiet")
-	if err != nil {
-		if gitErr, ok := err.(*GitError); ok && gitErr.ExitCode == 1 {
-			return true, nil
-		}
-		return false, fmt.Errorf("failed to check for unstaged changes: %w", err)
-	}
-
-	output, err := c.runGitCommand("ls-files", "--others", "--exclude-standard")
-	if err != nil {
-		return false, fmt.Errorf("failed to check for untracked files: %w", err)
-	}
-
-	return output != "", nil
-}
-
-func (c *ExecGitClient) HasAnyChanges() (bool, error) {
-	hasUnstaged, err := c.HasUnstagedChanges()
-	if err != nil {
-		return false, err
-	}
-	if hasUnstaged {
-		return true, nil
-	}
-	return c.HasStagedChanges()
-}
-
-func (c *ExecGitClient) GetDiff() (string, error) {
-	numstatOutput, err := c.getNumstatOutput()
-	if err != nil || numstatOutput == "" {
-		return "", err
-	}
-	return c.buildFilteredDiff(numstatOutput, []string{"diff", "--cached", "--no-color"}, "")
-}
-
-func (c *ExecGitClient) getNumstatOutput() (string, error) {
-	return c.runGitCommandRaw("diff", "--cached", "--numstat", "-z", "--no-renames", "--no-color")
-}
-
-func writeLimited(b *strings.Builder, s string, limit int) bool {
-	if s == "" {
-		return true
-	}
-	remaining := limit - b.Len()
-	if remaining <= 0 {
-		return false
-	}
-	if len(s) <= remaining {
-		b.WriteString(s)
-		return true
-	}
-	for remaining > 0 && !utf8.RuneStart(s[remaining]) {
-		remaining--
-	}
-	b.WriteString(s[:remaining])
-	return false
 }
 
 func (c *ExecGitClient) StageChanges() error {
@@ -231,7 +169,7 @@ func (c *ExecGitClient) AmendCommit(message string) error {
 }
 
 func (c *ExecGitClient) HasRemotes() (bool, error) {
-	output, err := c.runGitCommand("remote", "-v")
+	output, err := c.runGitCommand("remote")
 	if err != nil {
 		return false, fmt.Errorf("failed to check for remotes: %w", err)
 	}
@@ -239,18 +177,17 @@ func (c *ExecGitClient) HasRemotes() (bool, error) {
 }
 
 func (c *ExecGitClient) GetCurrentBranch() (string, error) {
-	if output, err := c.runGitCommand("branch", "--show-current"); err == nil && output != "" {
-		return normalizeBranchName(output), nil
-	}
-	output, err := c.runGitCommand("rev-parse", "--abbrev-ref", "HEAD")
+	output, err := c.runGitCommand("branch", "--show-current")
 	if err != nil {
 		return "", fmt.Errorf("failed to get current branch: %w", err)
 	}
-	return normalizeBranchName(output), nil
+	if output == "" {
+		return "HEAD", nil
+	}
+	return output, nil
 }
 
 func (c *ExecGitClient) GetPullRequestURL(remoteURL, branch string) (string, error) {
-	branch = normalizeBranchName(branch)
 	if branch == "" {
 		return "", fmt.Errorf("branch is empty")
 	}
@@ -273,7 +210,7 @@ func (c *ExecGitClient) GetPullRequestURL(remoteURL, branch string) (string, err
 	defer cancel()
 
 	output, err := c.runGHCommandContext(ctx, "pr", "list", "--repo", remoteInfo.Host+"/"+remoteInfo.Owner+"/"+remoteInfo.Repo,
-		"--state", "open", "--head", branch, "--json", "url", "--jq", ".[0].url // empty")
+		"--state", "open", "--head", branch, "--json", "url,isCrossRepository", "--jq", "map(select(.isCrossRepository == false))[0].url // empty")
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
 			return "", fmt.Errorf("pull request lookup timed out for branch %q", branch)
@@ -302,6 +239,7 @@ func (c *ExecGitClient) checkGHAuth(host string) error {
 
 func (c *ExecGitClient) runGHCommandContext(ctx context.Context, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "gh", args...)
+	cmd.WaitDelay = pipeWaitDelay
 	cmd.Dir = c.RepoPath
 	cmd.Env = append(os.Environ(), "GH_PROMPT_DISABLED=1")
 	output, err := cmd.CombinedOutput()
@@ -316,39 +254,6 @@ func (c *ExecGitClient) SetRemoteURL(remote, newURL string) error {
 		return fmt.Errorf("failed to set remote URL: %w", err)
 	}
 	return nil
-}
-
-func (c *ExecGitClient) GetLastCommitHash() (string, error) {
-	output, err := c.runGitCommand("rev-parse", "HEAD")
-	if err != nil {
-		return "", fmt.Errorf("failed to get last commit hash: %w", err)
-	}
-	return output, nil
-}
-
-func sumNumstatLines(output string) (additions, deletions int) {
-	for _, record := range splitNumstatRecords(output) {
-		parts := strings.Split(record, "\t")
-		if len(parts) < 2 {
-			continue
-		}
-		if add, err := strconv.Atoi(parts[0]); err == nil {
-			additions += add
-		}
-		if del, err := strconv.Atoi(parts[1]); err == nil {
-			deletions += del
-		}
-	}
-	return
-}
-
-func (c *ExecGitClient) GetDiffNumStatSummary() (additions int, deletions int, err error) {
-	output, err := c.getNumstatOutput()
-	if err != nil {
-		return 0, 0, fmt.Errorf("failed to get diff stats: %w", err)
-	}
-	additions, deletions = sumNumstatLines(output)
-	return
 }
 
 func (c *ExecGitClient) getCommitList(revisions ...string) ([]string, error) {
@@ -370,27 +275,34 @@ func (c *ExecGitClient) getCommitList(revisions ...string) ([]string, error) {
 }
 
 func (c *ExecGitClient) GetStatusShort() (string, error) {
-	output, err := c.runGitCommand("status", "--short")
+	output, err := c.runGitCommandRaw("--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none")
 	if err != nil {
 		return "", fmt.Errorf("failed to get status: %w", err)
 	}
-	return output, nil
+	return strings.TrimSuffix(output, "\n"), nil
 }
 
-func (c *ExecGitClient) GetDefaultBranch(remote string) (string, error) {
+var conventionalDefaultBranches = []string{"main", "master", "dev"}
+
+func (c *ExecGitClient) RemoteHeadBranch(remote string) (string, error) {
+	prefix := "refs/remotes/" + remote + "/"
+	output, err := c.runGitCommand("symbolic-ref", prefix+"HEAD")
+	return strings.TrimPrefix(output, prefix), err
+}
+
+func (c *ExecGitClient) DefaultBranchCandidates(remote string) ([]string, error) {
 	if remote == "" {
 		remote = "origin"
 	}
-	prefix := "refs/remotes/" + remote
-	output, err := c.runGitCommand("symbolic-ref", prefix+"/HEAD")
-	if err == nil {
-		return strings.TrimPrefix(output, prefix+"/"), nil
+	if branch, err := c.RemoteHeadBranch(remote); err == nil {
+		return []string{branch}, nil
 	}
 
-	for _, namespace := range []string{prefix, "refs/heads"} {
+	var candidates []string
+	for _, namespace := range []string{"refs/remotes/" + remote, "refs/heads"} {
 		output, listErr := c.runGitCommand("for-each-ref", "--format=%(refname)", namespace)
 		if listErr != nil {
-			return "", listErr
+			return nil, listErr
 		}
 		var branches []string
 		for _, ref := range strings.Split(output, "\n") {
@@ -399,16 +311,16 @@ func (c *ExecGitClient) GetDefaultBranch(remote string) (string, error) {
 				branches = append(branches, branch)
 			}
 		}
-		for _, candidate := range []string{"main", "master", "dev"} {
-			for _, branch := range branches {
-				if branch == candidate {
-					return branch, nil
-				}
+		if len(branches) == 1 && len(candidates) == 0 {
+			candidates = append(candidates, branches[0])
+			continue
+		}
+		for _, name := range conventionalDefaultBranches {
+			if slices.Contains(branches, name) {
+				candidates = append(candidates, name)
+				break
 			}
 		}
-		if len(branches) == 1 {
-			return branches[0], nil
-		}
 	}
-	return "", err
+	return slices.Compact(candidates), nil
 }

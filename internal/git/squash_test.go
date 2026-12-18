@@ -11,38 +11,42 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestExecGitClient_GetDefaultBranchFallsBackToOriginMaster(t *testing.T) {
+func TestDefaultBranchCandidatesFallBackToOriginMaster(t *testing.T) {
 	repo := newTestRepo(t)
 	head := runTestGit(t, repo, "rev-parse", "HEAD")
 	runTestGit(t, repo, "update-ref", "refs/remotes/origin/master", head)
 
 	client := &ExecGitClient{RepoPath: repo}
 
-	branch, err := client.GetDefaultBranch("")
+	branches, err := client.DefaultBranchCandidates("")
 
 	require.NoError(t, err)
-	assert.Equal(t, "master", branch)
+	assert.Equal(t, []string{"master"}, branches)
+	runTestGit(t, repo, "branch", "-m", "feature")
+	branches, err = client.DefaultBranchCandidates("")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"master"}, branches)
 }
 
-func TestExecGitClient_GetDefaultBranchPreservesSlashes(t *testing.T) {
+func TestDefaultBranchCandidatesPreferExplicitRemoteHEAD(t *testing.T) {
 	repo := newTestRepo(t)
 	runTestGit(t, repo, "update-ref", "refs/remotes/origin/release/stable", "HEAD")
 	runTestGit(t, repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release/stable")
 
-	branch, err := (&ExecGitClient{RepoPath: repo}).GetDefaultBranch("")
+	branches, err := (&ExecGitClient{RepoPath: repo}).DefaultBranchCandidates("")
 
 	require.NoError(t, err)
-	assert.Equal(t, "release/stable", branch)
+	assert.Equal(t, []string{"release/stable"}, branches)
 }
 
-func TestExecGitClient_GetDefaultBranchWithoutRemoteHEAD(t *testing.T) {
+func TestDefaultBranchCandidatesWithoutRemoteHEAD(t *testing.T) {
 	repo := newTestRepo(t)
 	runTestGit(t, repo, "branch", "feature")
 
-	branch, err := (&ExecGitClient{RepoPath: repo}).GetDefaultBranch("")
+	branches, err := (&ExecGitClient{RepoPath: repo}).DefaultBranchCandidates("")
 
 	require.NoError(t, err)
-	assert.Equal(t, "master", branch)
+	assert.Equal(t, []string{"master"}, branches)
 }
 
 func TestExecGitClient_FindBranchBaseUsesOriginMasterMergeBase(t *testing.T) {
@@ -129,11 +133,11 @@ func TestExecGitClient_GetDiffCachedRangeIncludesStagedChanges(t *testing.T) {
 
 	client := &ExecGitClient{RepoPath: repo}
 
-	diff, err := client.GetDiffCachedRange(base)
+	diff, err := client.StagedDiff(base)
 
 	require.NoError(t, err)
-	assert.Contains(t, diff, "committed.txt")
-	assert.Contains(t, diff, "dirty.txt")
+	assert.Contains(t, diff.Text, "committed.txt")
+	assert.Contains(t, diff.Text, "dirty.txt")
 }
 
 func TestExecGitClient_AmendCommitUsesMessage(t *testing.T) {
@@ -159,22 +163,21 @@ func TestExecGitClient_GetDiffUsesLiteralPathspecs(t *testing.T) {
 	runTestGit(t, repo, "add", ".")
 	client := &ExecGitClient{RepoPath: repo}
 
-	check := func(diff string, err error) {
+	check := func(diff Diff, err error) {
 		t.Helper()
 		require.NoError(t, err)
-		assert.Contains(t, diff, "+public content")
-		assert.Contains(t, diff, "a.txt: skipped")
-		assert.NotContains(t, diff, "synthetic private content")
+		assert.Contains(t, diff.Text, "+public content")
+		assert.Contains(t, diff.Text, "a.txt: skipped")
+		assert.NotContains(t, diff.Text, "synthetic private content")
 	}
-	check(client.GetDiff())
-	check(client.GetDiffCachedRange(base))
+	check(client.StagedDiff(""))
 	runTestGit(t, repo, "commit", "-m", "add files")
-	check(client.GetDiffRange(base))
+	check(client.StagedDiff(base))
 }
 
 func TestExecGitClient_DiffErrorsAreNotContent(t *testing.T) {
 	client := &ExecGitClient{RepoPath: t.TempDir()}
-	diff, err := client.GetDiff()
+	diff, err := client.StagedDiff("")
 	require.Error(t, err)
 	assert.Empty(t, diff)
 }
@@ -188,11 +191,11 @@ func TestExecGitClient_GetDiffUsesStagedRedactionRules(t *testing.T) {
 	writeTestFile(t, repo, ".gitattributes", "")
 	client := &ExecGitClient{RepoPath: repo}
 
-	diff, err := client.GetDiff()
+	diff, err := client.StagedDiff("")
 
 	require.NoError(t, err)
-	assert.Contains(t, diff, "private.txt: skipped")
-	assert.NotContains(t, diff, "synthetic private content")
+	assert.Contains(t, diff.Text, "private.txt: skipped")
+	assert.NotContains(t, diff.Text, "synthetic private content")
 }
 
 func TestExecGitClient_GetDiffUsesHistoricalRedactionRules(t *testing.T) {
@@ -204,16 +207,15 @@ func TestExecGitClient_GetDiffUsesHistoricalRedactionRules(t *testing.T) {
 	base := runTestGit(t, repo, "rev-parse", "HEAD")
 	runTestGit(t, repo, "rm", ".gitattributes", "private.txt")
 	client := &ExecGitClient{RepoPath: repo}
-	check := func(diff string, err error) {
+	check := func(diff Diff, err error) {
 		t.Helper()
 		require.NoError(t, err)
-		assert.Contains(t, diff, "private.txt: skipped")
-		assert.NotContains(t, diff, "synthetic private content")
+		assert.Contains(t, diff.Text, "private.txt: skipped")
+		assert.NotContains(t, diff.Text, "synthetic private content")
 	}
-	check(client.GetDiff())
-	check(client.GetDiffCachedRange(base))
+	check(client.StagedDiff(""))
 	runTestGit(t, repo, "commit", "-m", "delete private file")
-	check(client.GetDiffRange(base))
+	check(client.StagedDiff(base))
 }
 
 func TestExecGitClient_RedactedFileBecomingDirectory(t *testing.T) {
@@ -226,11 +228,11 @@ func TestExecGitClient_RedactedFileBecomingDirectory(t *testing.T) {
 	require.NoError(t, os.Mkdir(filepath.Join(repo, "data"), 0o755))
 	writeTestFile(t, repo, "data/child.txt", "content inside private boundary\n")
 	runTestGit(t, repo, "add", ".")
-	diff, err := (&ExecGitClient{RepoPath: repo}).GetDiff()
+	diff, err := (&ExecGitClient{RepoPath: repo}).StagedDiff("")
 	require.NoError(t, err)
-	assert.Contains(t, diff, "data/child.txt: skipped")
-	assert.NotContains(t, diff, "synthetic private file")
-	assert.NotContains(t, diff, "content inside private boundary")
+	assert.Contains(t, diff.Text, "data/child.txt: skipped")
+	assert.NotContains(t, diff.Text, "synthetic private file")
+	assert.NotContains(t, diff.Text, "content inside private boundary")
 }
 
 func TestExecGitClient_GetDiffRedactsLeadingWhitespacePaths(t *testing.T) {
@@ -239,11 +241,11 @@ func TestExecGitClient_GetDiffRedactsLeadingWhitespacePaths(t *testing.T) {
 	writeTestFile(t, repo, " private.txt", "synthetic private content\n")
 	runTestGit(t, repo, "add", ".")
 
-	diff, err := (&ExecGitClient{RepoPath: repo}).GetDiff()
+	diff, err := (&ExecGitClient{RepoPath: repo}).StagedDiff("")
 
 	require.NoError(t, err)
-	assert.Contains(t, diff, " private.txt: git-crypt")
-	assert.NotContains(t, diff, "synthetic private content")
+	assert.Contains(t, diff.Text, " private.txt: git-crypt")
+	assert.NotContains(t, diff.Text, "synthetic private content")
 }
 
 func TestExecGitClient_GetDiffDoesNotRunTextconv(t *testing.T) {
@@ -254,11 +256,47 @@ func TestExecGitClient_GetDiffDoesNotRunTextconv(t *testing.T) {
 	runTestGit(t, repo, "add", ".")
 	client := &ExecGitClient{RepoPath: repo}
 
-	diff, err := client.GetDiff()
+	diff, err := client.StagedDiff("")
 
 	require.NoError(t, err)
-	assert.Contains(t, diff, "+public")
-	assert.NotContains(t, diff, "synthetic-private-content")
+	assert.Contains(t, diff.Text, "+public")
+	assert.NotContains(t, diff.Text, "synthetic-private-content")
+}
+
+func TestStagedSubmoduleNeverExpandsPrivateContents(t *testing.T) {
+	repo := newTestRepo(t)
+	nested := filepath.Join(repo, "nested")
+	runTestGit(t, repo, "clone", "--local", newTestRepo(t), nested)
+	runTestGit(t, nested, "config", "user.email", "test@example.com")
+	runTestGit(t, nested, "config", "user.name", "Test")
+	runTestGit(t, repo, "add", "nested")
+	runTestGit(t, repo, "commit", "-m", "track nested repository")
+	writeTestFile(t, nested, ".gitattributes", "private.txt yawn=skip\n")
+	writeTestFile(t, nested, "private.txt", "synthetic private content\n")
+	runTestGit(t, nested, "add", ".")
+	runTestGit(t, nested, "commit", "-m", "change")
+	runTestGit(t, repo, "add", "nested")
+	runTestGit(t, repo, "config", "diff.submodule", "diff")
+	client := &ExecGitClient{RepoPath: repo}
+	diff, err := client.StagedDiff("")
+	require.NoError(t, err)
+	require.NotContains(t, diff.Text, "synthetic private content")
+	require.Contains(t, diff.Text, "Subproject commit")
+	runTestGit(t, repo, "config", "diff.ignoreSubmodules", "all")
+	staged, err := client.HasStagedChanges()
+	require.NoError(t, err)
+	require.True(t, staged)
+}
+
+func TestNamedGitCryptKeyRedactsPlaintext(t *testing.T) {
+	repo := newTestRepo(t)
+	writeTestFile(t, repo, ".gitattributes", "vault.txt filter=git-crypt-team diff=git-crypt-team\n")
+	writeTestFile(t, repo, "vault.txt", "synthetic private content\n")
+	runTestGit(t, repo, "add", ".")
+	diff, err := (&ExecGitClient{RepoPath: repo}).StagedDiff("")
+	require.NoError(t, err)
+	require.Contains(t, diff.Text, "vault.txt: git-crypt")
+	require.NotContains(t, diff.Text, "synthetic private content")
 }
 
 func TestExecGitClient_GetDiffRedactsDirectoryTransitions(t *testing.T) {
@@ -290,19 +328,18 @@ func TestExecGitClient_GetDiffRedactsDirectoryTransitions(t *testing.T) {
 			after()
 			runTestGit(t, repo, "add", ".")
 			client := &ExecGitClient{RepoPath: repo}
-			check := func(diff string, err error) {
+			check := func(diff Diff, err error) {
 				t.Helper()
 				require.NoError(t, err)
-				assert.Contains(t, diff, "public file content")
-				assert.Contains(t, diff, "public directory content")
-				assert.Contains(t, diff, "data/private.txt: skipped")
-				assert.NotContains(t, diff, "synthetic private content")
+				assert.Contains(t, diff.Text, "public file content")
+				assert.Contains(t, diff.Text, "public directory content")
+				assert.Contains(t, diff.Text, "data/private.txt: skipped")
+				assert.NotContains(t, diff.Text, "synthetic private content")
 			}
 
-			check(client.GetDiff())
-			check(client.GetDiffCachedRange(base))
+			check(client.StagedDiff(""))
 			runTestGit(t, repo, "commit", "-m", "after transition")
-			check(client.GetDiffRange(base))
+			check(client.StagedDiff(base))
 		})
 	}
 }
@@ -368,7 +405,7 @@ func TestExecGitClient_StashRestoresOnlyItsOwnWork(t *testing.T) {
 	require.NotEmpty(t, stash)
 	require.NotEqual(t, oldStash, stash)
 	assert.NoFileExists(t, filepath.Join(repo, "untracked.txt"))
-	require.NoError(t, client.StashPop(stash))
+	require.NoError(t, client.RestoreStash(stash, "refs/heads/master"))
 	assert.FileExists(t, filepath.Join(repo, "untracked.txt"))
 	assert.Equal(t, oldStash, runTestGit(t, repo, "rev-parse", "refs/stash"))
 	assert.Equal(t, oldStash, runTestGit(t, repo, "stash", "list", "--format=%H"))
@@ -385,26 +422,38 @@ func TestExecGitClient_StashWithoutChangesPreservesExistingStash(t *testing.T) {
 	stash, err := client.Stash()
 	require.NoError(t, err)
 	assert.Empty(t, stash)
-	require.NoError(t, client.StashPop(stash))
+	require.NoError(t, client.RestoreStash(stash, "refs/heads/master"))
 	assert.Equal(t, oldStash, runTestGit(t, repo, "rev-parse", "refs/stash"))
 	assert.Empty(t, runTestGit(t, repo, "status", "--porcelain"))
 }
 
 func TestExecGitClient_StashPreservesIndex(t *testing.T) {
 	repo := newTestRepo(t)
+	t.Setenv("GIT_AUTHOR_DATE", "2026-01-01T10:00:00Z")
+	t.Setenv("GIT_COMMITTER_DATE", "2026-01-01T10:00:00Z")
 	writeTestFile(t, repo, "README.md", "staged work\n")
 	runTestGit(t, repo, "add", "README.md")
 	writeTestFile(t, repo, "README.md", "unstaged work\n")
+	runTestGit(t, repo, "stash", "push", "--include-untracked")
+	old := runTestGit(t, repo, "rev-parse", "refs/stash")
+	runTestGit(t, repo, "stash", "apply", "--index")
 	client := &ExecGitClient{RepoPath: repo}
 	staged := runTestGit(t, repo, "diff", "--cached")
 	unstaged := runTestGit(t, repo, "diff")
 
 	stash, err := client.Stash()
 	require.NoError(t, err)
-	require.NoError(t, client.StashPop(stash))
+	require.NotEmpty(t, stash)
+	writeTestFile(t, repo, "late.txt", "added while waiting\n")
+	runTestGit(t, repo, "add", "late.txt")
+	require.ErrorContains(t, client.RestoreStash(stash, "refs/heads/master"), stash)
+	require.Equal(t, "late.txt", runTestGit(t, repo, "diff", "--cached", "--name-only"))
+	require.Equal(t, stash, runTestGit(t, repo, "rev-parse", "refs/stash"))
+	runTestGit(t, repo, "rm", "-f", "late.txt")
+	require.NoError(t, client.RestoreStash(stash, "refs/heads/master"))
 	assert.Equal(t, staged, runTestGit(t, repo, "diff", "--cached"))
 	assert.Equal(t, unstaged, runTestGit(t, repo, "diff"))
-	assert.Empty(t, runTestGit(t, repo, "stash", "list"))
+	assert.Equal(t, old, runTestGit(t, repo, "stash", "list", "--format=%H"))
 }
 
 func newTestRepo(t *testing.T) string {

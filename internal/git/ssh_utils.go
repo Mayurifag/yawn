@@ -1,6 +1,7 @@
 package git
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -11,15 +12,16 @@ const noIdentitiesMsg = "The agent has no identities"
 
 var ErrSSHAddNotFound = errors.New("ssh-add not found in PATH")
 
-func CheckSSHKeysAvailable() (bool, error) {
-	_, err := exec.LookPath("ssh-add")
-	if err != nil {
-		return false, fmt.Errorf("%w: %w", ErrSSHAddNotFound, err)
+func CheckSSHKeysAvailable(ctx context.Context) (bool, error) {
+	cmd := exec.CommandContext(ctx, "ssh-add", "-l")
+	if cmd.Err != nil {
+		return false, fmt.Errorf("%w: %w", ErrSSHAddNotFound, cmd.Err)
 	}
-
-	cmd := exec.Command("ssh-add", "-l")
+	cmd.WaitDelay = pipeWaitDelay
 	output, err := cmd.CombinedOutput()
-
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
 	if err == nil {
 		return true, nil
 	}

@@ -53,6 +53,15 @@ func AskYesNo(prompt string, defaultYes bool) bool {
 	return result
 }
 
+func ReadLine(prompt string) (string, error) {
+	fmt.Printf("%s%s ", promptPrefix, prompt)
+	input, err := reader.ReadString('\n')
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(input), nil
+}
+
 func AskForSecret(prompt string) (secret string, err error) {
 	var terminal *term.Terminal
 	if term.IsTerminal(int(os.Stdin.Fd())) {
@@ -156,18 +165,10 @@ func readSingleKey() string {
 }
 
 func PrintDirtyChanges(status string) {
-	lines := strings.Split(strings.TrimSpace(status), "\n")
-	count := 0
+	lines := strings.Split(status, "\n")
+	fmt.Printf("%s %d file(s) with changes:\n", infoPrefix, len(lines))
 	for _, l := range lines {
-		if l != "" {
-			count++
-		}
-	}
-	fmt.Printf("%s %d file(s) with changes:\n", infoPrefix, count)
-	for _, l := range lines {
-		if l != "" {
-			fmt.Printf("  %s\n", colorYellow.Sprint(l))
-		}
+		fmt.Printf("  %s\n", colorYellow.Sprint(l))
 	}
 }
 

@@ -55,38 +55,22 @@ var envFields = []envField{
 		c.RequestTimeoutSeconds = n
 		return true
 	}},
-	{EnvPrefix + "AUTO_STAGE", "AutoStage", func(c *Config, v string) bool {
+	boolEnv("AUTO_STAGE", "AutoStage", func(c *Config, b bool) { c.AutoStage = b }),
+	boolEnv("AUTO_SPLIT", "AutoSplit", func(c *Config, b bool) { c.AutoSplit = b }),
+	boolEnv("AUTO_PUSH", "AutoPush", func(c *Config, b bool) { c.AutoPush = b }),
+	boolEnv("WAIT_FOR_SSH_KEYS", "WaitForSSHKeys", func(c *Config, b bool) { c.WaitForSSHKeys = b }),
+	boolEnv("SQUASH_AUTO_PUSH", "SquashAutoPush", func(c *Config, b bool) { c.SquashAutoPush = b }),
+}
+
+func boolEnv(key, source string, set func(*Config, bool)) envField {
+	return envField{EnvPrefix + key, source, func(c *Config, v string) bool {
 		b, err := strconv.ParseBool(v)
 		if err != nil {
 			return false
 		}
-		c.AutoStage = b
+		set(c, b)
 		return true
-	}},
-	{EnvPrefix + "AUTO_PUSH", "AutoPush", func(c *Config, v string) bool {
-		b, err := strconv.ParseBool(v)
-		if err != nil {
-			return false
-		}
-		c.AutoPush = b
-		return true
-	}},
-	{EnvPrefix + "WAIT_FOR_SSH_KEYS", "WaitForSSHKeys", func(c *Config, v string) bool {
-		b, err := strconv.ParseBool(v)
-		if err != nil {
-			return false
-		}
-		c.WaitForSSHKeys = b
-		return true
-	}},
-	{EnvPrefix + "SQUASH_AUTO_PUSH", "SquashAutoPush", func(c *Config, v string) bool {
-		b, err := strconv.ParseBool(v)
-		if err != nil {
-			return false
-		}
-		c.SquashAutoPush = b
-		return true
-	}},
+	}}
 }
 
 func setProviderAPIKey(cfg *Config, provider, apiKey string) {
@@ -236,6 +220,10 @@ func applyFlags(cfg *Config, flags CLIFlags) {
 	if flags.AutoStage != nil {
 		cfg.AutoStage = *flags.AutoStage
 		cfg.sources["AutoStage"] = "flag"
+	}
+	if flags.AutoSplit != nil {
+		cfg.AutoSplit = *flags.AutoSplit
+		cfg.sources["AutoSplit"] = "flag"
 	}
 	if flags.AutoPush != nil {
 		cfg.AutoPush = *flags.AutoPush

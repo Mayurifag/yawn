@@ -42,7 +42,6 @@ func TestClassifyEntry(t *testing.T) {
 	tests := []struct {
 		name  string
 		entry numstatEntry
-		attrs map[string]string
 		want  fileCategory
 	}{
 		{
@@ -54,18 +53,6 @@ func TestClassifyEntry(t *testing.T) {
 			name:  "binary by numstat",
 			entry: numstatEntry{path: "logo.png", binary: true},
 			want:  catBinary,
-		},
-		{
-			name:  "git-crypt via filter attr",
-			entry: numstatEntry{path: "secrets.yml"},
-			attrs: map[string]string{"filter": "git-crypt", "diff": "git-crypt"},
-			want:  catGitCrypt,
-		},
-		{
-			name:  "git-crypt via diff attr only",
-			entry: numstatEntry{path: "secrets.yml"},
-			attrs: map[string]string{"diff": "git-crypt"},
-			want:  catGitCrypt,
 		},
 		{
 			name:  "ejson encrypted",
@@ -93,34 +80,15 @@ func TestClassifyEntry(t *testing.T) {
 			want:  catLockfile,
 		},
 		{
-			name:  "yawn=skip attr",
-			entry: numstatEntry{path: "any.txt"},
-			attrs: map[string]string{"yawn": "skip"},
-			want:  catSkipped,
-		},
-		{
-			name:  "yawn boolean set attr",
-			entry: numstatEntry{path: "any.txt"},
-			attrs: map[string]string{"yawn": "set"},
-			want:  catSkipped,
-		},
-		{
-			name:  "git-crypt beats encrypted suffix",
-			entry: numstatEntry{path: "secrets.gpg"},
-			attrs: map[string]string{"filter": "git-crypt"},
-			want:  catGitCrypt,
-		},
-		{
-			name:  "yawn skip beats binary",
-			entry: numstatEntry{path: "img.png", binary: true},
-			attrs: map[string]string{"yawn": "skip"},
-			want:  catSkipped,
+			name:  "text bun lockfile",
+			entry: numstatEntry{path: "module/bun.lock"},
+			want:  catLockfile,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := classifyEntry(tt.entry, tt.attrs)
+			got := classifyEntry(tt.entry)
 			assert.Equal(t, tt.want, got)
 		})
 	}
@@ -158,16 +126,9 @@ func TestFormatRedactedSummaryIsBounded(t *testing.T) {
 	assert.Contains(t, summary, "more file(s) omitted")
 }
 
-func TestParseCheckAttrOutput(t *testing.T) {
-	out := "foo.go\x00filter\x00unspecified\x00foo.go\x00diff\x00unspecified\x00secrets.yml\x00filter\x00git-crypt\x00"
-	got := parseCheckAttrOutput(out)
-
-	assert.Equal(t, "unspecified", got["foo.go"]["filter"])
-	assert.Equal(t, "unspecified", got["foo.go"]["diff"])
-	assert.Equal(t, "git-crypt", got["secrets.yml"]["filter"])
-}
-
-func TestParseCheckAttrOutput_Empty(t *testing.T) {
-	got := parseCheckAttrOutput("")
-	assert.Empty(t, got)
+func TestRedactionAttributes(t *testing.T) {
+	got := map[string]fileCategory{}
+	applyRedactionAttributes(got, "foo.go\x00filter\x00unspecified\x00vault\x00diff\x00git-crypt\x00private\x00yawn\x00set\x00")
+	applyRedactionAttributes(got, "private\x00filter\x00git-crypt-team\x00vault\x00diff\x00unspecified\x00")
+	assert.Equal(t, map[string]fileCategory{"vault": catGitCrypt, "private": catSkipped}, got)
 }

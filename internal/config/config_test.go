@@ -22,7 +22,7 @@ func TestLoadConfigRejectsInvalidTimeout(t *testing.T) {
 
 func TestLoadConfigRejectsInvalidBooleanOverrides(t *testing.T) {
 	setupXDGConfig(t, "auto_push = true\nsquash_auto_push = true\n")
-	for _, key := range []string{"YAWN_AUTO_PUSH", "YAWN_AUTO_STAGE", "YAWN_SQUASH_AUTO_PUSH", "YAWN_WAIT_FOR_SSH_KEYS"} {
+	for _, key := range []string{"YAWN_AUTO_PUSH", "YAWN_AUTO_STAGE", "YAWN_AUTO_SPLIT", "YAWN_SQUASH_AUTO_PUSH", "YAWN_WAIT_FOR_SSH_KEYS"} {
 		for _, value := range []string{"no", ""} {
 			t.Run(key+"="+value, func(t *testing.T) {
 				t.Setenv(key, value)
@@ -59,6 +59,15 @@ func TestSaveAPIKeyUpdatesStandardConfig(t *testing.T) {
 	cfg, err := LoadConfig(t.TempDir(), CLIFlags{})
 	require.NoError(t, err)
 	assert.Equal(t, "second-key", cfg.GetAPIKey())
+}
+
+func TestSavingProjectProviderKeyKeepsUserProvider(t *testing.T) {
+	setupXDGConfig(t, "main_provider = \"opencode_cli\"\n")
+	require.NoError(t, SaveProviderAPIKeyToUserConfig(ProviderGemini, "test-key"))
+	cfg, err := LoadConfig(t.TempDir(), CLIFlags{})
+	require.NoError(t, err)
+	require.Equal(t, ProviderOpenCodeCLI, cfg.GetMainProvider())
+	require.Equal(t, "test-key", cfg.GetProviderConfig(ProviderGemini).APIKey)
 }
 
 func TestExplicitEmptyOverrides(t *testing.T) {
@@ -114,6 +123,7 @@ func TestLoadConfig_Defaults(t *testing.T) {
 	assert.Equal(t, DefaultGeminiModel, providerCfg.Model)
 	assert.Equal(t, DefaultTimeoutSecs, cfg.RequestTimeoutSeconds)
 	assert.Equal(t, DefaultAutoStage, cfg.AutoStage)
+	assert.False(t, cfg.AutoSplit)
 	assert.Equal(t, DefaultAutoPush, cfg.AutoPush)
 	assert.Equal(t, DefaultPushCommand, cfg.PushCommand)
 	assert.Equal(t, DefaultPrompt, cfg.Prompt)

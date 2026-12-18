@@ -38,9 +38,25 @@ func TestPushUnpublishedBranchAndSetUpstream(t *testing.T) {
 	assert.Equal(t, "refs/heads/feature", runTestGit(t, repo, "config", "branch.feature.merge"))
 }
 
+func TestPushOnlyPublishesTheExactBranch(t *testing.T) {
+	repo, remote, client := newPushTestRepo(t)
+	runTestGit(t, repo, "switch", "-c", "heads/review")
+	runTestGit(t, repo, "tag", "-a", "local", "-m", "not for publication")
+	runTestGit(t, repo, "config", "push.followTags", "true")
+	plan, err := client.PreparePush("git push origin HEAD")
+	require.NoError(t, err)
+	_, err = client.Push(plan, false)
+	require.NoError(t, err)
+	require.Equal(t, "refs/heads/heads/review\nrefs/heads/master", runTestGit(t, remote, "for-each-ref", "--format=%(refname)", "refs/heads", "refs/tags"))
+}
+
 func TestPushPreviewUsesPushURLAndDestination(t *testing.T) {
 	repo, fetchRemote, client := newPushTestRepo(t)
 	pushRemote := t.TempDir()
+	if runtime.GOOS != "windows" {
+		pushRemote = filepath.Join(pushRemote, "destination ")
+		require.NoError(t, os.Mkdir(pushRemote, 0700))
+	}
 	runTestGit(t, pushRemote, "init", "--bare")
 	base := runTestGit(t, repo, "rev-parse", "master")
 	remoteHead := runTestGit(t, repo, "commit-tree", "HEAD^{tree}", "-p", base, "-m", "remote work")
@@ -137,13 +153,49 @@ func TestPushLinksRenamedBranchPreservesStackedParent(t *testing.T) {
 	runTestGit(t, repo, "commit", "--allow-empty", "-m", "parent work")
 	runTestGit(t, repo, "checkout", "-b", "child-feature")
 
-	links := PushLinks(&ExecGitClient{RepoPath: repo}, PushTarget{
+	target := PushTarget{
 		Remote: "origin", URL: "git@gitlab.com:owner/repo.git",
 		Branch: "review", LocalBranch: "child-feature", DefaultBranch: "master",
-	})
+	}
+	client := &ExecGitClient{RepoPath: repo}
+	for _, output := range []string{
+		"",
+		"remote: https://gitlab.com/owner/repo/-/merge_requests/new?merge_request%5Bsource_branch%5D=review",
+		"remote: https://gitlab.com/other/repo/-/merge_requests/12",
+		"remote: https://gitlab.com/owner/repo/other/-/merge_requests/12",
+	} {
+		links := PushLinks(client, target, output)
+		assert.Contains(t, links.SuggestPRLink, "merge_request%5Btarget_branch%5D=parent-feature")
+		assert.Contains(t, links.SuggestPRLink, "merge_request%5Bsource_branch%5D=review")
+	}
 
-	assert.Contains(t, links.SuggestPRLink, "merge_request%5Btarget_branch%5D=parent-feature")
-	assert.Contains(t, links.SuggestPRLink, "merge_request%5Bsource_branch%5D=review")
+	const existing = "https://gitlab.com/owner/repo/-/merge_requests/12"
+	assert.Equal(t, existing, PushLinks(client, target, "remote: "+existing).PRLink)
+}
+
+func TestPushLinksUsesDestinationDefaultBranch(t *testing.T) {
+	repo := newTestRepo(t)
+	runTestGit(t, repo, "switch", "-c", "dev")
+	client := &ExecGitClient{RepoPath: repo}
+	target := PushTarget{
+		Remote: "origin", URL: "git@gitlab.com:owner/repo.git",
+		LocalBranch: "dev", Branch: "dev", DefaultBranch: "master",
+	}
+	links := PushLinks(client, target, "")
+	require.Contains(t, links.SuggestPRLink, "merge_request%5Bsource_branch%5D=dev")
+	require.Contains(t, links.SuggestPRLink, "merge_request%5Btarget_branch%5D=master")
+	target.DefaultBranch = "dev"
+	require.Empty(t, PushLinks(client, target, "").SuggestPRLink)
+}
+
+func TestPushLinksWithoutKnownDefaultBranch(t *testing.T) {
+	repo := t.TempDir()
+	runTestGit(t, repo, "init")
+	client := &ExecGitClient{RepoPath: repo}
+	for _, branch := range []string{"main", "master", "dev"} {
+		target := PushTarget{Remote: "origin", URL: "git@gitlab.com:owner/repo.git", Branch: branch, LocalBranch: branch}
+		require.Empty(t, PushLinks(client, target, "").SuggestPRLink)
+	}
 }
 
 func TestResolvePushTargetRejectsAmbiguousCommands(t *testing.T) {
@@ -173,6 +225,25 @@ func TestPushPreviewFailureIsReturned(t *testing.T) {
 	runTestGit(t, repo, "remote", "set-url", "--push", "origin", t.TempDir()+"/missing")
 	_, err := client.PreparePush("git push origin HEAD")
 	require.ErrorContains(t, err, "cannot inspect push destination")
+}
+
+func TestPushErrorsOmitEmbeddedCredentials(t *testing.T) {
+	repo, _, client := newPushTestRepo(t)
+	for _, raw := range []string{
+		"https://user:dummy@example.invalid/team/repo.git",
+		"https://user:dummy%value@example.invalid/team/repo.git",
+		"ssh://user:dummy@example.invalid/team/repo.git",
+	} {
+		runTestGit(t, repo, "remote", "set-url", "--push", "origin", raw)
+		for _, remote := range []string{"origin", raw} {
+			_, err := client.ResolvePushTarget("git push " + remote + " HEAD")
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), "dummy")
+		}
+	}
+	runTestGit(t, repo, "remote", "set-url", "--push", "origin", "ssh://git@example.invalid/team/repo.git")
+	_, err := client.ResolvePushTarget("git push origin HEAD")
+	require.NoError(t, err)
 }
 
 func TestGitLabNestedNamespace(t *testing.T) {

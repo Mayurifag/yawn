@@ -4,18 +4,16 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 )
 
-var prURLRe = regexp.MustCompile(`https://\S+`)
+var prURLRe = regexp.MustCompile(`(https://\S+?)/(?:-/)?(?:pull|merge_requests)/[0-9]+\b`)
 
-func extractPRLink(output string) string {
-	for line := range strings.SplitSeq(output, "\n") {
-		if match := prURLRe.FindString(line); match != "" {
-			lower := strings.ToLower(match)
-			if strings.Contains(lower, "/pull/") || strings.Contains(lower, "merge_request") || strings.Contains(lower, "/compare/") {
-				return strings.TrimRight(match, ".,;)")
-			}
+func extractPRLink(output, repoLink string) string {
+	for _, match := range prURLRe.FindAllStringSubmatch(output, -1) {
+		if match[1] == repoLink {
+			return match[0]
 		}
 	}
 	return ""
@@ -80,23 +78,10 @@ func ParseRemoteURL(remoteURL string) (*RemoteInfo, error) {
 	return parseParsedURL(remoteURL)
 }
 
-var defaultBranches = map[string]bool{
-	"main":   true,
-	"master": true,
-	"dev":    true,
-}
-
-func normalizeBranchName(branch string) string {
-	branch = strings.TrimPrefix(branch, "refs/heads/")
-	return strings.TrimPrefix(branch, "heads/")
-}
-
 func GeneratePRURL(host, owner, repo, branch, baseBranch string) string {
-	branch = normalizeBranchName(branch)
-	if host == "" || owner == "" || repo == "" || branch == "" || defaultBranches[branch] {
+	if host == "" || owner == "" || repo == "" || branch == "" {
 		return ""
 	}
-	baseBranch = normalizeBranchName(strings.TrimSpace(baseBranch))
 	if baseBranch == branch {
 		return ""
 	}
@@ -125,7 +110,6 @@ func FindPullRequestURL(gitClient GitClient, remoteURL, branch string) string {
 	if err != nil || !isGitHubHost(remote.Host) {
 		return ""
 	}
-	branch = normalizeBranchName(branch)
 	prURL, err := gitClient.GetPullRequestURL(remoteURL, branch)
 	if err != nil {
 		return ""
@@ -134,60 +118,32 @@ func FindPullRequestURL(gitClient GitClient, remoteURL, branch string) string {
 }
 
 type PushResult struct {
-	Success       bool
 	PRLink        string
 	SuggestPRLink string
 	RepoLink      string
 }
 
-type PushProvider interface {
-	ExecutePush(plan *PushPlan, force bool) (*PushResult, error)
-	HasRemotes() (bool, error)
-}
-
-type Pusher struct {
-	gitClient GitClient
-}
-
-func NewPusher(gitClient GitClient) *Pusher {
-	return &Pusher{gitClient: gitClient}
-}
-
-func (p *Pusher) ExecutePush(plan *PushPlan, force bool) (*PushResult, error) {
-	output, err := p.gitClient.Push(plan, force)
-	if err != nil {
-		return nil, err
-	}
-	result := PushLinks(p.gitClient, plan.Target)
-	result.Success = true
-	if link := extractPRLink(output); link != "" {
-		result.PRLink = link
-		result.SuggestPRLink = ""
-	}
-	return &result, nil
-}
-
-func PushLinks(client GitClient, target PushTarget) PushResult {
+func PushLinks(client GitClient, target PushTarget, output string) PushResult {
 	result := PushResult{}
 	remote, err := ParseRemoteURL(target.URL)
 	if err != nil {
 		return result
 	}
 	result.RepoLink = GenerateRepoLink(remote.Host, remote.Owner, remote.Repo)
-	defaultBranch := target.DefaultBranch
-	if defaultBranch == "" {
-		defaultBranch, _ = client.GetDefaultBranch(target.Remote)
+	defaults := []string{target.DefaultBranch}
+	if target.DefaultBranch == "" {
+		defaults, _ = client.DefaultBranchCandidates(target.Remote)
 	}
-	if target.Branch != defaultBranch {
-		result.PRLink = FindPullRequestURL(client, target.URL, target.Branch)
-		if result.PRLink == "" {
-			baseBranch, _ := client.FindBranchBaseRef(target.LocalBranch)
-			result.SuggestPRLink = GeneratePRURL(remote.Host, remote.Owner, remote.Repo, target.Branch, baseBranch)
-		}
+	if slices.Contains(defaults, target.Branch) {
+		return result
+	}
+	result.PRLink = FindPullRequestURL(client, target.URL, target.Branch)
+	if result.PRLink == "" {
+		result.PRLink = extractPRLink(output, result.RepoLink)
+	}
+	if result.PRLink == "" && (len(defaults) > 0 || !slices.Contains(conventionalDefaultBranches, target.Branch)) {
+		baseBranch, _ := client.FindBranchBaseRef(target.LocalBranch)
+		result.SuggestPRLink = GeneratePRURL(remote.Host, remote.Owner, remote.Repo, target.Branch, baseBranch)
 	}
 	return result
-}
-
-func (p *Pusher) HasRemotes() (bool, error) {
-	return p.gitClient.HasRemotes()
 }

@@ -50,8 +50,10 @@ func (c *fallbackClient) startFallback(ctx context.Context, systemPrompt, userCo
 func (s *fallbackStream) Collect(onChunk func(string)) (string, error) {
 	emitted := false
 	message, err := s.primary.Collect(func(chunk string) {
-		emitted = true
-		onChunk(chunk)
+		if onChunk != nil {
+			emitted = true
+			onChunk(chunk)
+		}
 	})
 	if err == nil {
 		return message, nil

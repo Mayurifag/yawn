@@ -15,6 +15,32 @@ type Stream interface {
 	Collect(onChunk func(string)) (string, error)
 }
 
+type providerStream struct {
+	ctx  context.Context
+	read func(emit func(string)) error
+}
+
+func (s providerStream) Collect(onChunk func(string)) (string, error) {
+	var sb strings.Builder
+	err := s.read(func(chunk string) {
+		if onChunk != nil {
+			onChunk(chunk)
+		}
+		sb.WriteString(chunk)
+	})
+	if s.ctx.Err() != nil {
+		return "", s.ctx.Err()
+	}
+	if err != nil {
+		return "", err
+	}
+	text := strings.TrimSpace(sb.String())
+	if text == "" {
+		return "", errors.New("empty response from AI provider")
+	}
+	return text, nil
+}
+
 type Client interface {
 	GenerateCommitMessageStream(ctx context.Context, systemPrompt, userContent string) (Stream, error)
 }

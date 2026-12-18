@@ -10,20 +10,18 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 const openCodeCLILowReasoningVariant = "low"
+const OpenCodeCLIAgentInstructions = "Generate only the requested output from the supplied diff. Never use tools."
+const OpenCodeCLIInstructions = "Do not use tools. Do not include reasoning, analysis, or commentary. Return only the requested output."
 
 // A private server applies these permissions without changing the user's service.
-const openCodeCLIConfig = `{"snapshots":false,"agents":{"yawn":{"mode":"primary","system":"Generate only the requested commit message from the supplied diff. Never use tools.","permissions":[{"action":"*","resource":"*","effect":"deny"}]}}}`
+const openCodeCLIConfig = `{"snapshots":false,"agents":{"yawn":{"mode":"primary","system":"` + OpenCodeCLIAgentInstructions + `","permissions":[{"action":"*","resource":"*","effect":"deny"}]}}}`
 
 type openCodeCLIClient struct {
 	model string
-}
-
-type openCodeCLIStream struct {
-	ch  <-chan streamResult
-	ctx context.Context
 }
 
 type openCodeCLIEvent struct {
@@ -56,6 +54,12 @@ func (c *openCodeCLIClient) GenerateCommitMessageStream(ctx context.Context, sys
 	if err != nil {
 		return nil, fmt.Errorf("failed to capture opencode output: %w", err)
 	}
+	cmd.WaitDelay = 250 * time.Millisecond
+	terminate := providerTerminator(cmd)
+	cmd.Cancel = func() error {
+		_ = stdout.Close()
+		return terminate()
+	}
 	if err := cmd.Start(); err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -63,44 +67,20 @@ func (c *openCodeCLIClient) GenerateCommitMessageStream(ctx context.Context, sys
 		return nil, openCodeCLICommandError(err, stderr.String())
 	}
 
-	ch := make(chan streamResult, 16)
-	go func() {
-		defer close(ch)
-		scanErr := scanOpenCodeCLIOutput(ctx, stdout, ch)
-		waitErr := cmd.Wait()
-		if ctx.Err() != nil {
-			return
-		}
+	return providerStream{ctx, func(emit func(string)) error {
+		scanErr := scanOpenCodeCLIOutput(stdout, emit)
 		if scanErr != nil {
-			sendStreamResult(ctx, ch, streamResult{err: scanErr})
-			return
+			_ = cmd.Cancel()
+		}
+		waitErr := cmd.Wait()
+		if scanErr != nil {
+			return scanErr
 		}
 		if waitErr != nil {
-			sendStreamResult(ctx, ch, streamResult{err: openCodeCLICommandError(waitErr, stderr.String())})
+			return openCodeCLICommandError(waitErr, stderr.String())
 		}
-	}()
-
-	return &openCodeCLIStream{ch: ch, ctx: ctx}, nil
-}
-
-func (s *openCodeCLIStream) Collect(onChunk func(string)) (string, error) {
-	var sb strings.Builder
-	for result := range s.ch {
-		if result.err != nil {
-			return "", result.err
-		}
-		if result.text == "" {
-			continue
-		}
-		if onChunk != nil {
-			onChunk(result.text)
-		}
-		sb.WriteString(result.text)
-	}
-	if s.ctx != nil && s.ctx.Err() != nil {
-		return "", s.ctx.Err()
-	}
-	return strings.TrimSpace(sb.String()), nil
+		return nil
+	}}, nil
 }
 
 func openCodeCLIArgs(model string) []string {
@@ -119,45 +99,25 @@ func openCodeCLIArgs(model string) []string {
 func openCodeCLIPrompt(systemPrompt, userContent string) string {
 	parts := []string{
 		strings.TrimSpace(systemPrompt),
-		"Do not use tools. Do not include reasoning, analysis, or commentary. Return only the requested commit message.",
+		OpenCodeCLIInstructions,
 		strings.TrimSpace(userContent),
 	}
 	return strings.Join(parts, "\n\n")
 }
 
-func parseOpenCodeCLIOutput(output []byte) (string, error) {
-	var sb strings.Builder
-	for _, line := range bytes.Split(output, []byte("\n")) {
-		text, err := parseOpenCodeCLIEvent(line)
-		if err != nil {
-			return "", err
-		}
-		sb.WriteString(text)
-	}
-	return strings.TrimSpace(sb.String()), nil
-}
-
-func scanOpenCodeCLIOutput(ctx context.Context, output io.Reader, ch chan<- streamResult) error {
+func scanOpenCodeCLIOutput(output io.Reader, emit func(string)) error {
 	scanner := bufio.NewScanner(output)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	var firstErr error
+	scanner.Buffer(nil, 1024*1024)
 	for scanner.Scan() {
 		text, err := parseOpenCodeCLIEvent(scanner.Bytes())
 		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
+			return err
 		}
-		if firstErr != nil || text == "" {
-			continue
+		if text != "" {
+			emit(text)
 		}
-		sendStreamResult(ctx, ch, streamResult{text: text})
 	}
-	if err := scanner.Err(); err != nil && firstErr == nil {
-		firstErr = err
-	}
-	return firstErr
+	return scanner.Err()
 }
 
 func parseOpenCodeCLIEvent(line []byte) (string, error) {

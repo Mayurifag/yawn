@@ -7,8 +7,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/Mayurifag/yawn/internal/config"
 	"github.com/stretchr/testify/assert"
@@ -31,7 +37,7 @@ func TestGeminiHTTPStreamCompletion(t *testing.T) {
 				_, _ = io.WriteString(w, tc.body)
 			}))
 			t.Cleanup(server.Close)
-			stream, err := startJSONStream(context.Background(), server.URL, "test-key", struct{}{}, nil, parseGeminiChatEvent)
+			stream, err := startJSONStream(t.Context(), server.URL, "test-key", geminiChatRequest{})
 			require.NoError(t, err)
 
 			message, err := stream.Collect(nil)
@@ -63,17 +69,83 @@ func TestParseGeminiChatEventDone(t *testing.T) {
 	assert.Equal(t, "", text)
 }
 
-func TestParseOpenCodeCLIOutput(t *testing.T) {
-	text, err := parseOpenCodeCLIOutput([]byte("{\"type\":\"step_start\"}\n{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"fix\"}}\n{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\": config\"}}\n"))
-
-	assert.NoError(t, err)
-	assert.Equal(t, "fix: config", text)
+func TestEmptyGeminiStreamUsesFallback(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	t.Cleanup(server.Close)
+	primary, err := startJSONStream(t.Context(), server.URL, "test-key", geminiChatRequest{})
+	require.NoError(t, err)
+	client := fallbackClient{
+		primary: testClient{stream: primary},
+		fallback: func() (Client, error) {
+			return testClient{stream: testStream{text: "fix: recovered"}}, nil
+		},
+	}
+	stream, err := client.GenerateCommitMessageStream(t.Context(), "", "")
+	require.NoError(t, err)
+	text, err := stream.Collect(func(string) {})
+	require.NoError(t, err)
+	require.Equal(t, "fix: recovered", text)
 }
 
-func TestParseOpenCodeCLIOutputError(t *testing.T) {
-	_, err := parseOpenCodeCLIOutput([]byte("{\"type\":\"error\",\"error\":{\"message\":\"failed\"}}\n"))
+func TestOpenCodeStream(t *testing.T) {
+	for _, tc := range []struct {
+		events  string
+		want    string
+		failure string
+	}{
+		{`{"type":"step_start"}
+{"type":"text","part":{"type":"text","text":"fix"}}
+{"type":"text","part":{"type":"text","text":": config"}}`, "fix: config", ""},
+		{`{"type":"error","error":{"message":"failed"}}`, "", "failed"},
+	} {
+		stream := providerStream{t.Context(), func(emit func(string)) error {
+			return scanOpenCodeCLIOutput(strings.NewReader(tc.events), emit)
+		}}
+		text, err := stream.Collect(nil)
+		if tc.failure != "" {
+			require.ErrorContains(t, err, tc.failure)
+		} else {
+			require.NoError(t, err)
+		}
+		require.Equal(t, tc.want, text)
+	}
+}
 
-	assert.ErrorContains(t, err, "failed")
+func TestOpenCodeCancellationDoesNotWaitForInheritedPipes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "opencode"), []byte(`#!/bin/sh
+cat >/dev/null
+sleep 5 &
+printf '{"type":"text","part":{"type":"text","text":"%s"}}\n' "$!"
+wait
+`), 0700))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stream, err := newOpenCodeCLIClient(config.DefaultOpenCodeCLIModel).GenerateCommitMessageStream(ctx, "prompt", "diff")
+	require.NoError(t, err)
+	var start time.Time
+	var child *os.Process
+	text, err := stream.Collect(func(chunk string) {
+		pid, parseErr := strconv.Atoi(chunk)
+		require.NoError(t, parseErr)
+		child, err = os.FindProcess(pid)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = child.Kill() })
+		start = time.Now()
+		cancel()
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, text)
+	require.Less(t, time.Since(start), 2*time.Second)
+	require.Eventually(t, func() bool {
+		return child.Signal(syscall.Signal(0)) != nil
+	}, time.Second, 10*time.Millisecond, "provider child still running")
 }
 
 func TestOpenCodeCLIArgs(t *testing.T) {

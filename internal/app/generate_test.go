@@ -47,7 +47,7 @@ func TestGenerateCommitMessageRetriesStreamDeadline(t *testing.T) {
 	}}
 	a := &App{Config: config.Config{RequestTimeoutSeconds: 30}}
 
-	message, err := a.generateCommitMessageAndStream(context.Background(), client, "", "")
+	message, err := a.generate(context.Background(), client, commitMessage, "")
 
 	require.NoError(t, err)
 	assert.Equal(t, "fix: retry deadline", message)
@@ -61,7 +61,7 @@ func TestGenerateTimeoutPreservesProviderError(t *testing.T) {
 	}}
 	a := &App{Config: config.Config{RequestTimeoutSeconds: 30}}
 
-	_, err := a.doGenerateStream(context.Background(), client, "", "")
+	_, err := a.doGenerateStream(context.Background(), client, commitMessage, "")
 
 	require.ErrorIs(t, err, errRequestTimeout)
 	assert.ErrorIs(t, err, providerErr)

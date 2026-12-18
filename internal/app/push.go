@@ -1,9 +1,9 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/Mayurifag/yawn/internal/git"
@@ -16,62 +16,56 @@ const (
 )
 
 func (a *App) waitForSSHKeys() error {
-	keysAvailable, err := git.CheckSSHKeysAvailable()
-	if err != nil {
-		if errors.Is(err, git.ErrSSHAddNotFound) {
-			ui.PrintError(err.Error())
-			ui.PrintInfo("Please install ssh-add or disable the wait_for_ssh_keys option.")
-			return err
-		}
-		ui.PrintError(fmt.Sprintf("checking SSH keys: %v", err))
-		ui.PrintInfo("Continuing with push operation...")
-		return nil
-	}
-	if keysAvailable {
-		return nil
-	}
-
-	ui.PrintInfo(fmt.Sprintf("Waiting for SSH keys to become available (enabled via %s)... Press CTRL+C to cancel.", a.Config.GetConfigSource("WaitForSSHKeys")))
-	spinner := ui.StartSpinner("Checking for SSH keys...")
-	defer ui.StopSpinner(spinner)
-
-	timeout := time.After(sshWaitTimeout)
-	ticker := time.NewTicker(sshPollInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ticker.C:
-			keysAvailable, err = git.CheckSSHKeysAvailable()
-			if err != nil {
-				ui.PrintError(fmt.Sprintf("checking SSH keys: %v", err))
-				return nil
-			}
-			if keysAvailable {
+	ctx, cancel := context.WithTimeout(context.Background(), sshWaitTimeout)
+	defer cancel()
+	for first := true; ; first = false {
+		available, err := git.CheckSSHKeysAvailable(ctx)
+		switch {
+		case errors.Is(err, git.ErrSSHAddNotFound):
+			return fmt.Errorf("%w; install ssh-add or disable wait_for_ssh_keys", err)
+		case ctx.Err() != nil:
+			return fmt.Errorf("timed out waiting for SSH keys after %s", sshWaitTimeout)
+		case err != nil:
+			ui.PrintError(fmt.Sprintf("checking SSH keys: %v", err))
+			ui.PrintInfo("Continuing with push operation...")
+			return nil
+		case available:
+			if !first {
 				ui.PrintSuccess("SSH keys detected.")
-				return nil
 			}
-		case <-timeout:
+			return nil
+		}
+		if first {
+			ui.PrintInfo(fmt.Sprintf("Waiting for SSH keys to become available (enabled via %s)... Press CTRL+C to cancel.", a.Config.GetConfigSource("WaitForSSHKeys")))
+			defer ui.StopSpinner(ui.StartSpinner("Checking for SSH keys"))
+		}
+		select {
+		case <-time.After(sshPollInterval):
+		case <-ctx.Done():
 			return fmt.Errorf("timed out waiting for SSH keys after %s", sshWaitTimeout)
 		}
 	}
 }
 
 func (a *App) doPush(plan *git.PushPlan, force bool) error {
-	var result *git.PushResult
+	var output string
 	var err error
 	for attempt := range networkMaxRetries {
-		spinner := ui.StartSpinner("Pushing changes...")
-		result, err = a.Pusher.ExecutePush(plan, force)
+		spinner := ui.StartSpinner("Pushing changes")
+		output, err = a.GitClient.Push(plan, force)
 		ui.StopSpinner(spinner)
 		if err == nil {
 			break
 		}
 		var gitErr *git.GitError
-		if errors.As(err, &gitErr) && strings.Contains(gitErr.Output, "non-fast-forward") && !force && !plan.Target.Force {
+		if !force && !plan.Target.Force && errors.As(err, &gitErr) && gitErr.Command == "git push" &&
+			containsAny(gitErr.Output, "(non-fast-forward)", "(fetch first)") {
 			fresh, previewErr := a.GitClient.PreparePush(a.Config.PushCommand)
 			if previewErr != nil {
 				return previewErr
+			}
+			if !plan.SamePush(fresh) {
+				return fmt.Errorf("push source or destination changed since preview; inspect the branch before retrying")
 			}
 			return a.confirmAndPush(fresh, true, false)
 		}
@@ -87,18 +81,14 @@ func (a *App) doPush(plan *git.PushPlan, force bool) error {
 	if err != nil {
 		return fmt.Errorf("failed to push: %w", err)
 	}
-	if !result.Success {
-		return fmt.Errorf("push failed")
-	}
-
 	ui.PrintSuccess("Successfully pushed changes.")
-	printLinks(result.RepoLink, result.PRLink, result.SuggestPRLink)
+	printLinks(git.PushLinks(a.GitClient, plan.Target, output))
 
 	return nil
 }
 
 func (a *App) preparePush() (*git.PushPlan, error) {
-	hasRemotes, err := a.Pusher.HasRemotes()
+	hasRemotes, err := a.GitClient.HasRemotes()
 	if err != nil {
 		return nil, fmt.Errorf("failed to check for remote repositories: %w", err)
 	}
@@ -114,18 +104,6 @@ func (a *App) preparePush() (*git.PushPlan, error) {
 	return a.GitClient.PreparePush(a.Config.PushCommand)
 }
 
-func (a *App) pushChanges(force, auto bool) error {
-	plan, err := a.preparePush()
-	if err != nil || plan == nil {
-		return err
-	}
-	return a.confirmAndPush(plan, force, auto && len(plan.RemoteCommits) == 0)
-}
-
-func (a *App) handlePushOperation() error {
-	return a.pushChanges(false, a.Config.AutoPush)
-}
-
 func (a *App) handleUnpushedCommits() error {
 	plan, err := a.preparePush()
 	if err != nil || plan == nil {
@@ -133,7 +111,7 @@ func (a *App) handleUnpushedCommits() error {
 	}
 	if len(plan.LocalCommits) == 0 && plan.RemoteHead != "" {
 		ui.PrintInfo("No unpushed commits detected.")
-		a.printSquashLinks()
+		printLinks(git.PushLinks(a.GitClient, plan.Target, ""))
 		return nil
 	}
 	ui.PrintInfo(fmt.Sprintf("%d unpushed commit(s) found:", len(plan.LocalCommits)))
@@ -159,14 +137,23 @@ func (a *App) confirmAndPush(plan *git.PushPlan, force, auto bool) error {
 	return a.doPush(plan, needsForce)
 }
 
-func (a *App) handleSquashPush(original string) error {
+func (a *App) pushCommitted(snapshot git.StagedSnapshot, squash bool) error {
 	plan, err := a.preparePush()
 	if err != nil || plan == nil {
 		return err
 	}
+	if plan.Target.LocalBranch != snapshot.BranchName() || plan.Tree != snapshot.Tree {
+		return fmt.Errorf("not pushing: the branch or committed files differ from the reviewed changes; inspect HEAD")
+	}
+	if !squash {
+		return a.confirmAndPush(plan, false, a.Config.AutoPush)
+	}
+	if len(plan.RemoteCommits) > 0 && plan.Target.Branch == plan.Target.DefaultBranch {
+		return fmt.Errorf("squashed locally; refusing to overwrite the default branch %q of %q", plan.Target.Branch, plan.Target.Remote)
+	}
 	auto := a.Config.SquashAutoPush
 	if auto && len(plan.RemoteCommits) > 0 {
-		auto, err = a.GitClient.IsAncestor(plan.RemoteHead, original)
+		auto, err = a.GitClient.IsAncestor(plan.RemoteHead, snapshot.Head)
 		if err != nil {
 			return fmt.Errorf("cannot verify the destination against pre-squash history: %w", err)
 		}

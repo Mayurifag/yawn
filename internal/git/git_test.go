@@ -12,27 +12,28 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestGetDiffNumStatSummary(t *testing.T) {
+func TestStagedDiffStats(t *testing.T) {
 	repo := newTestRepo(t)
 	client := &ExecGitClient{RepoPath: repo}
-	add, del, err := client.GetDiffNumStatSummary()
+	diff, err := client.StagedDiff("")
 	assert.NoError(t, err)
-	assert.Zero(t, add)
-	assert.Zero(t, del)
+	assert.Empty(t, diff)
 	writeTestFile(t, repo, "README.md", "one\ntwo\n")
 	writeTestFile(t, repo, "extra.txt", "three\n")
 	writeTestFile(t, repo, "binary.dat", "\x00binary")
 	runTestGit(t, repo, "add", ".")
-	add, del, err = client.GetDiffNumStatSummary()
+	diff, err = client.StagedDiff("")
 	assert.NoError(t, err)
-	assert.Equal(t, 3, add)
-	assert.Equal(t, 1, del)
-	_, _, err = (&ExecGitClient{RepoPath: t.TempDir()}).GetDiffNumStatSummary()
-	assert.Error(t, err)
+	assert.Equal(t, 3, diff.Additions)
+	assert.Equal(t, 1, diff.Deletions)
 }
 
 func TestRepositoryRoot(t *testing.T) {
 	repoPath := t.TempDir()
+	if runtime.GOOS != "windows" {
+		repoPath = filepath.Join(repoPath, "project ")
+		assert.NoError(t, os.Mkdir(repoPath, 0755))
+	}
 	runGitTestCommand(t, repoPath, "init")
 	subdir := filepath.Join(repoPath, "subdir")
 	assert.NoError(t, os.Mkdir(subdir, 0755))
@@ -55,7 +56,7 @@ func TestRepositoryRootOutsideGitRepository(t *testing.T) {
 	assert.ErrorIs(t, err, ErrNotRepository)
 }
 
-func TestExecGitClient_HasUnstagedChanges(t *testing.T) {
+func TestExecGitClient_Status(t *testing.T) {
 	for _, state := range []string{"clean", "modified", "untracked", "staged"} {
 		t.Run(state, func(t *testing.T) {
 			repo := newTestRepo(t)
@@ -69,18 +70,18 @@ func TestExecGitClient_HasUnstagedChanges(t *testing.T) {
 				runTestGit(t, repo, "add", ".")
 			}
 			client := &ExecGitClient{RepoPath: repo}
-			unstaged, err := client.HasUnstagedChanges()
+			runGitTestCommand(t, repo, "config", "status.showUntrackedFiles", "no")
+			status, err := client.GetStatusShort()
 			assert.NoError(t, err)
-			assert.Equal(t, state == "modified" || state == "untracked", unstaged)
+			assert.Equal(t, map[string]string{
+				"clean": "", "modified": " M README.md", "untracked": "?? new.txt", "staged": "M  README.md",
+			}[state], status)
 			staged, err := client.HasStagedChanges()
 			assert.NoError(t, err)
 			assert.Equal(t, state == "staged", staged)
-			anyChanges, err := client.HasAnyChanges()
-			assert.NoError(t, err)
-			assert.Equal(t, state != "clean", anyChanges)
 		})
 	}
-	_, err := (&ExecGitClient{RepoPath: t.TempDir()}).HasUnstagedChanges()
+	_, err := (&ExecGitClient{RepoPath: t.TempDir()}).GetStatusShort()
 	assert.Error(t, err)
 }
 
@@ -94,7 +95,7 @@ func TestExecGitClient_GetPullRequestURLUsesGHWhenAvailable(t *testing.T) {
 if [ "$1" = "auth" ]; then
 	exit 0
 fi
-if [ "$*" = 'pr list --repo github.com/other-owner/other-repo --state open --head feature/test --json url --jq .[0].url // empty' ]; then
+if [ "$*" = 'pr list --repo github.com/other-owner/other-repo --state open --head heads/feature/test --json url,isCrossRepository --jq map(select(.isCrossRepository == false))[0].url // empty' ]; then
 	echo "https://github.com/other-owner/other-repo/pull/20"
 	exit 0
 fi
@@ -103,7 +104,7 @@ exit 1
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	client := &ExecGitClient{RepoPath: repoPath}
-	url, err := client.GetPullRequestURL("git@github.com:other-owner/other-repo.git", "refs/heads/feature/test")
+	url, err := client.GetPullRequestURL("git@github.com:other-owner/other-repo.git", "heads/feature/test")
 	assert.NoError(t, err)
 	assert.Equal(t, "https://github.com/other-owner/other-repo/pull/20", url)
 }
@@ -124,13 +125,13 @@ func TestExecGitClient_GetDiffSummarizesOverBudgetFiles(t *testing.T) {
 	runGitTestCommand(t, repoPath, "add", ".")
 
 	client := &ExecGitClient{RepoPath: repoPath}
-	diff, err := client.GetDiff()
+	diff, err := client.StagedDiff("")
 
 	assert.NoError(t, err)
-	assert.Contains(t, diff, "large diff omitted")
-	assert.Contains(t, diff, "big.txt")
-	assert.Contains(t, diff, "small.txt")
-	assert.LessOrEqual(t, len(diff), MaxDiffBytes)
+	assert.Contains(t, diff.Text, "large diff omitted")
+	assert.Contains(t, diff.Text, "big.txt")
+	assert.Contains(t, diff.Text, "small.txt")
+	assert.LessOrEqual(t, len(diff.Text), MaxDiffBytes)
 }
 
 func TestExecGitClient_GetPullRequestURLChecksGHAuthBeforePRLookup(t *testing.T) {
@@ -224,7 +225,7 @@ func BenchmarkGetDiffManyFiles(b *testing.B) {
 	client := &ExecGitClient{RepoPath: repo}
 	b.ResetTimer()
 	for b.Loop() {
-		if _, err := client.GetDiff(); err != nil {
+		if _, err := client.StagedDiff(""); err != nil {
 			b.Fatal(err)
 		}
 	}

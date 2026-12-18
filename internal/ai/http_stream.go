@@ -8,46 +8,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 )
 
 const maxErrorBodyBytes = 4096
 
 var jsonStreamHTTPClient = &http.Client{Transport: http.DefaultTransport.(*http.Transport).Clone()}
 
-type streamResult struct {
-	text string
-	err  error
-}
-
-type httpStream struct {
-	ch  <-chan streamResult
-	ctx context.Context
-}
-
-type streamParser func([]byte) (string, bool, error)
-
-func (s *httpStream) Collect(onChunk func(string)) (string, error) {
-	var sb strings.Builder
-	for result := range s.ch {
-		if result.err != nil {
-			return "", result.err
-		}
-		if result.text == "" {
-			continue
-		}
-		if onChunk != nil {
-			onChunk(result.text)
-		}
-		sb.WriteString(result.text)
-	}
-	if s.ctx != nil && s.ctx.Err() != nil {
-		return "", s.ctx.Err()
-	}
-	return sb.String(), nil
-}
-
-func startJSONStream(ctx context.Context, endpoint, apiKey string, payload any, headers map[string]string, parse streamParser) (Stream, error) {
+func startJSONStream(ctx context.Context, endpoint, apiKey string, payload geminiChatRequest) (Stream, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("failed to encode request: %w", err)
@@ -60,9 +27,6 @@ func startJSONStream(ctx context.Context, endpoint, apiKey string, payload any, 
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
-	for key, value := range headers {
-		req.Header.Set(key, value)
-	}
 
 	resp, err := jsonStreamHTTPClient.Do(req)
 	if err != nil {
@@ -74,50 +38,37 @@ func startJSONStream(ctx context.Context, endpoint, apiKey string, payload any, 
 		return nil, statusError{StatusCode: resp.StatusCode, Body: string(body)}
 	}
 
-	ch := make(chan streamResult, 16)
-	go func() {
-		defer close(ch)
+	return providerStream{ctx, func(emit func(string)) error {
 		defer func() { _ = resp.Body.Close() }()
-		scanSSE(ctx, resp.Body, ch, parse)
-	}()
-
-	return &httpStream{ch: ch, ctx: ctx}, nil
+		return scanSSE(resp.Body, emit)
+	}}, nil
 }
 
-func scanSSE(ctx context.Context, body io.Reader, ch chan<- streamResult, parse streamParser) {
+func scanSSE(body io.Reader, emit func(string)) error {
 	scanner := bufio.NewScanner(body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	scanner.Buffer(nil, 1024*1024)
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, ":") || !strings.HasPrefix(line, "data:") {
+		data, ok := bytes.CutPrefix(bytes.TrimSpace(scanner.Bytes()), []byte("data:"))
+		if !ok {
 			continue
 		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "[DONE]" {
-			return
+		data = bytes.TrimSpace(data)
+		if string(data) == "[DONE]" {
+			return nil
 		}
-		text, done, err := parse([]byte(data))
+		text, done, err := parseGeminiChatEvent(data)
 		if err != nil {
-			sendStreamResult(ctx, ch, streamResult{err: err})
-			return
+			return err
 		}
 		if text != "" {
-			sendStreamResult(ctx, ch, streamResult{text: text})
+			emit(text)
 		}
 		if done {
-			return
+			return nil
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		sendStreamResult(ctx, ch, streamResult{err: err})
-		return
+		return err
 	}
-	sendStreamResult(ctx, ch, streamResult{err: io.ErrUnexpectedEOF})
-}
-
-func sendStreamResult(ctx context.Context, ch chan<- streamResult, result streamResult) {
-	select {
-	case ch <- result:
-	case <-ctx.Done():
-	}
+	return io.ErrUnexpectedEOF
 }

@@ -228,7 +228,7 @@ func TestGeneratePRURL(t *testing.T) {
 			owner:    "owner",
 			repo:     "repo",
 			branch:   "heads/opencode",
-			expected: "https://github.com/owner/repo/compare/opencode?expand=1",
+			expected: "https://github.com/owner/repo/compare/heads/opencode?expand=1",
 		},
 		{
 			name:     "GitHub branch with refs heads prefix",
@@ -236,7 +236,7 @@ func TestGeneratePRURL(t *testing.T) {
 			owner:    "owner",
 			repo:     "repo",
 			branch:   "refs/heads/opencode",
-			expected: "https://github.com/owner/repo/compare/opencode?expand=1",
+			expected: "https://github.com/owner/repo/compare/refs/heads/opencode?expand=1",
 		},
 		{
 			name:     "GitHub branch with prefixed base",
@@ -245,7 +245,7 @@ func TestGeneratePRURL(t *testing.T) {
 			repo:     "repo",
 			branch:   "heads/opencode",
 			base:     "refs/heads/beta",
-			expected: "https://github.com/owner/repo/compare/beta...opencode?expand=1",
+			expected: "https://github.com/owner/repo/compare/refs/heads/beta...heads/opencode?expand=1",
 		},
 		{
 			name:     "GitLab feature branch",
@@ -279,30 +279,6 @@ func TestGeneratePRURL(t *testing.T) {
 			repo:     "repo",
 			branch:   "my-branch",
 			expected: "https://gitlab.company.com/owner/repo/-/merge_requests/new?merge_request%5Bsource_branch%5D=my-branch",
-		},
-		{
-			name:     "default branch main returns empty",
-			host:     "github.com",
-			owner:    "owner",
-			repo:     "repo",
-			branch:   "main",
-			expected: "",
-		},
-		{
-			name:     "default branch master returns empty",
-			host:     "github.com",
-			owner:    "owner",
-			repo:     "repo",
-			branch:   "master",
-			expected: "",
-		},
-		{
-			name:     "default branch dev returns empty",
-			host:     "github.com",
-			owner:    "owner",
-			repo:     "repo",
-			branch:   "dev",
-			expected: "",
 		},
 		{
 			name:     "base equal branch returns empty",
@@ -417,6 +393,15 @@ func TestGenerateRepoLink(t *testing.T) {
 	}
 }
 
+type pullRequestClient struct {
+	GitClient
+	lookup func(string, string) (string, error)
+}
+
+func (c pullRequestClient) GetPullRequestURL(remote, branch string) (string, error) {
+	return c.lookup(remote, branch)
+}
+
 func TestFindPullRequestURL(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -444,7 +429,7 @@ func TestFindPullRequestURL(t *testing.T) {
 			shouldLookup: true,
 		},
 		{
-			name:         "GitHub lookup strips heads prefix",
+			name:         "GitHub lookup preserves heads prefix",
 			host:         "github.com",
 			branch:       "heads/opencode",
 			lookupURL:    "https://github.com/owner/repo/pull/20",
@@ -463,10 +448,10 @@ func TestFindPullRequestURL(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			lookedUp := false
-			client := &MockGitClient{
-				MockGetPullRequestURL: func(_ string, branch string) (string, error) {
+			client := pullRequestClient{
+				lookup: func(_ string, branch string) (string, error) {
 					lookedUp = true
-					expectedBranch := normalizeBranchName(tt.branch)
+					expectedBranch := tt.branch
 					if branch != expectedBranch {
 						t.Errorf("GetPullRequestURL branch = %q, expected %q", branch, expectedBranch)
 					}
@@ -486,18 +471,9 @@ func TestFindPullRequestURL(t *testing.T) {
 	}
 }
 
-func TestExecutePushUsesExistingPullRequest(t *testing.T) {
-	client := &MockGitClient{
-		MockPush: func(*PushPlan, bool) (string, error) {
-			return "Everything up-to-date", nil
-		},
-		MockGetCurrentBranch: func() (string, error) {
-			return "opencode", nil
-		},
-		MockGetDefaultBranch: func(string) (string, error) {
-			return "master", nil
-		},
-		MockGetPullRequestURL: func(remoteURL, branch string) (string, error) {
+func TestPushLinksUseExistingPullRequest(t *testing.T) {
+	client := pullRequestClient{
+		lookup: func(remoteURL, branch string) (string, error) {
 			if remoteURL != "git@github.com:owner/repo.git" {
 				t.Errorf("wrong push URL: %q", remoteURL)
 			}
@@ -508,10 +484,7 @@ func TestExecutePushUsesExistingPullRequest(t *testing.T) {
 		},
 	}
 
-	result, err := NewPusher(client).ExecutePush(&PushPlan{Target: PushTarget{Remote: "upstream", URL: "git@github.com:owner/repo.git", Branch: "opencode"}}, false)
-	if err != nil {
-		t.Fatalf("ExecutePush() unexpected error: %v", err)
-	}
+	result := PushLinks(client, PushTarget{Remote: "upstream", URL: "git@github.com:owner/repo.git", Branch: "opencode", DefaultBranch: "master"}, "https://github.com/owner/repo/compare/opencode")
 	if result.PRLink != "https://github.com/owner/repo/pull/20" {
 		t.Errorf("PRLink = %q, expected existing PR URL", result.PRLink)
 	}

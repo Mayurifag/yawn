@@ -9,15 +9,13 @@ ifeq ($(OS),Windows_NT)
 INSTALL_NAME := $(INSTALL_NAME).exe
 APP_NAME := $(APP_NAME).exe
 endif
-OUTPUT_DIR ?= $(CURDIR)
+export OUTPUT_DIR ?= $(CURDIR)
 GOBIN ?= $(HOME)/.local/bin
 # Normalize Windows-style paths (e.g. from GOBIN env var set by mise on Windows)
 override GOBIN := $(shell cygpath -u '$(GOBIN)' 2>/dev/null || echo '$(GOBIN)')
 VERSION ?= $(shell git describe --tags --abbrev=0 2>/dev/null || echo "dev")
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "")
 LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)
-RELEASE_WAIT_SECONDS ?= 600
-RELEASE_WAIT_INTERVAL ?= 10
 
 # Go commands
 GO := go
@@ -33,7 +31,7 @@ all: build
 
 # Build the application
 build:
-	$(GOBUILD) -ldflags="$(LDFLAGS)" -o $(OUTPUT_DIR)/$(APP_NAME) $(CMD_PATH)
+	$(GOBUILD) -ldflags="$(LDFLAGS)" -o "$${OUTPUT_DIR:?}/$(APP_NAME)" $(CMD_PATH)
 
 # Install the application to GOBIN
 install: ci
@@ -43,33 +41,7 @@ install: ci
 
 # Install latest release via mise
 install-release:
-	@echo "==> Installing latest release of yawn via mise..."
-	@set -e; \
-	current_tag=$$(git describe --tags --abbrev=0 2>/dev/null || true); \
-	if [ -z "$$current_tag" ]; then \
-		echo "Error: no release tag found"; \
-		exit 1; \
-	fi; \
-	version=$${current_tag#v}; \
-	elapsed=0; \
-	echo "==> Waiting for GitHub release assets for $$current_tag..."; \
-	until curl -fsSL "https://api.github.com/repos/Mayurifag/yawn/releases/tags/$$current_tag" | grep -q '"browser_download_url"'; do \
-		if [ $$elapsed -ge $(RELEASE_WAIT_SECONDS) ]; then \
-			echo "Error: release assets for $$current_tag were not available after $(RELEASE_WAIT_SECONDS)s"; \
-			exit 1; \
-		fi; \
-		sleep $(RELEASE_WAIT_INTERVAL); \
-		elapsed=$$((elapsed + $(RELEASE_WAIT_INTERVAL))); \
-	done; \
-	config_file=$$(chezmoi source-path "$(HOME)/.config/mise/config.toml"); \
-	if [ ! -f "$$config_file" ]; then \
-		echo "Error: $$config_file not found"; \
-		exit 1; \
-	fi; \
-	perl -0pi -e 's/("github:Mayurifag\/yawn"\s*=\s*")[^"]+(")/$${1}'"$$version"'$${2}/' "$$config_file"; \
-	chezmoi apply "$(HOME)/.config/mise/config.toml"; \
-	mise cache clear; \
-	mise install github:Mayurifag/yawn@$$version
+	@sh scripts/install-release.sh
 	@"$(MAKE)" --no-print-directory uninstall
 
 # Uninstall the application from GOBIN
@@ -81,7 +53,7 @@ uninstall:
 # Clean build artifacts
 clean:
 	$(GOCLEAN)
-	rm -f $(OUTPUT_DIR)/$(APP_NAME) coverage.*
+	rm -f -- "$${OUTPUT_DIR:?}/$(APP_NAME)" coverage.out
 
 ci: check-fmt vet lint test
 
@@ -113,44 +85,15 @@ coverage:
 
 # Internal function to create and push a tag
 _create_tag:
-	@if [ -z "$(TAG)" ]; then \
-		echo "Error: TAG variable is required"; \
-		exit 1; \
-	fi
-	@echo "Creating tag: $(TAG)"
-	@git tag -a $(TAG) -m "Release $(TAG)"
-	@git push origin $(TAG)
+	@test -n "$$TAG" || { echo "Error: TAG variable is required"; exit 1; }
+	@echo "Creating tag: $$TAG"
+	@git tag -a "$$TAG" -m "Release $$TAG"
+	@git push origin "$$TAG"
 
-# Release - bump version and push new tag
+release rerelease: export MAKE := $(MAKE)
+
 release:
-	@echo "==> Creating new release..."
-	@set -e; \
-	current_tag=$$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0"); \
-	major=$$(echo $$current_tag | cut -d. -f1 | tr -d v); \
-	minor=$$(echo $$current_tag | cut -d. -f2); \
-	patch=$$(echo $$current_tag | cut -d. -f3); \
-	patch=$$((patch + 1)); \
-	new_tag="v$$major.$$minor.$$patch"; \
-	echo "Current tag: $$current_tag, New tag: $$new_tag"; \
-	"$(MAKE)" _create_tag TAG=$$new_tag; \
-	printf "Run make install-release now? [y/N] "; \
-	read answer || answer=; \
-	case "$$answer" in \
-		[Yy]|[Yy][Ee][Ss]) "$(MAKE)" install-release ;; \
-		*) echo "Skipping install-release." ;; \
-	esac
+	@sh scripts/release.sh
 
-# Re-release - remove previous tag and create new release
 rerelease:
-	@echo "==> Re-releasing (removing previous tag and creating new one)..."
-	@current_tag=$$(git describe --tags --abbrev=0 2>/dev/null); \
-	if [ -z "$$current_tag" ]; then \
-		echo "No previous tag found, creating initial release..."; \
-		"$(MAKE)" release; \
-	else \
-		echo "Removing previous tag: $$current_tag"; \
-		git tag -d $$current_tag 2>/dev/null || true; \
-		git push origin :refs/tags/$$current_tag 2>/dev/null || true; \
-		echo "Re-creating the same tag: $$current_tag"; \
-		"$(MAKE)" _create_tag TAG=$$current_tag; \
-	fi
+	@sh scripts/release.sh --replace

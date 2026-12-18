@@ -17,6 +17,7 @@ const (
 	DefaultOpenCodeCLIModel = "openai/gpt-5.3-codex-spark"
 	DefaultTimeoutSecs      = 15
 	DefaultAutoStage        = false
+	DefaultAutoSplit        = false
 	DefaultAutoPush         = false
 	DefaultPushCommand      = "git push origin HEAD"
 	DefaultWaitForSSHKeys   = false
@@ -26,6 +27,7 @@ const (
 type CLIFlags struct {
 	APIKey    *string
 	AutoStage *bool
+	AutoSplit *bool
 	AutoPush  *bool
 }
 
@@ -41,6 +43,7 @@ type Config struct {
 	RequestTimeoutSeconds int                       `toml:"request_timeout_seconds"`
 	Prompt                string                    `toml:"prompt,multiline"`
 	AutoStage             bool                      `toml:"auto_stage"`
+	AutoSplit             bool                      `toml:"auto_split"`
 	AutoPush              bool                      `toml:"auto_push"`
 	PushCommand           string                    `toml:"push_command"`
 	WaitForSSHKeys        bool                      `toml:"wait_for_ssh_keys"`
@@ -56,6 +59,7 @@ func defaultConfig() Config {
 		RequestTimeoutSeconds: DefaultTimeoutSecs,
 		Prompt:                DefaultPrompt,
 		AutoStage:             DefaultAutoStage,
+		AutoSplit:             DefaultAutoSplit,
 		AutoPush:              DefaultAutoPush,
 		PushCommand:           DefaultPushCommand,
 		WaitForSSHKeys:        DefaultWaitForSSHKeys,

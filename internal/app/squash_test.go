@@ -15,14 +15,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestRunSquashGenerationFailurePreservesBranch(t *testing.T) {
+func TestCancelledSquashPreservesBranch(t *testing.T) {
 	a, original := newSquashTestApp(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
 	err := a.RunSquash(ctx, "")
 
-	require.Error(t, err)
+	require.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, original, squashTestGit(t, a, "rev-parse", "HEAD"))
 	assert.Empty(t, squashTestGit(t, a, "status", "--porcelain"))
 }
@@ -38,6 +38,114 @@ func TestRunSquashPreservesTree(t *testing.T) {
 	assert.Equal(t, "feat: squash branch", squashTestGit(t, a, "log", "-1", "--format=%s"))
 	assert.Equal(t, tree, squashTestGit(t, a, "rev-parse", "HEAD^{tree}"))
 	assert.Empty(t, squashTestGit(t, a, "status", "--porcelain"))
+}
+
+func TestSquashRefusesRecreatedParentBelowBranchPoint(t *testing.T) {
+	a, original := newSquashTestApp(t)
+	fakeSquashOpenCode(t)
+	squashTestGit(t, a, "branch", "stack", "HEAD~1")
+	squashTestGit(t, a, "switch", "-c", "child", "stack")
+	squashTestGit(t, a, "merge", "--ff-only", "feature")
+	squashTestGit(t, a, "branch", "-D", "stack")
+	squashTestGit(t, a, "branch", "stack", "master")
+
+	require.ErrorContains(t, a.RunSquash(t.Context(), ""), "--base")
+	require.Equal(t, original, squashTestGit(t, a, "rev-parse", "HEAD"))
+	require.NoError(t, a.RunSquash(t.Context(), "master"))
+	require.Equal(t, "1", squashTestGit(t, a, "rev-list", "--count", "master..HEAD"))
+}
+
+func TestSquashProtectsConfiguredRemoteDefaultBranch(t *testing.T) {
+	a, original := newSquashTestApp(t)
+	fakeSquashOpenCode(t)
+	remote := t.TempDir()
+	squashTestGit(t, a, "init", "--bare", "-b", "feature", remote)
+	squashTestGit(t, a, "remote", "add", "upstream", remote)
+	squashTestGit(t, a, "push", "upstream", "feature")
+	squashTestGit(t, a, "remote", "set-head", "upstream", "feature")
+	a.Config.PushCommand = "git push upstream HEAD"
+	a.Config.SquashAutoPush = true
+
+	require.ErrorContains(t, a.RunSquash(t.Context(), ""), "default branch")
+	require.Equal(t, original, squashTestGit(t, a, "rev-parse", "HEAD"))
+	require.Equal(t, original, squashTestGit(t, a, "--git-dir="+remote, "rev-parse", "HEAD"))
+}
+
+func TestSquashProtectsLocalDefaultWhenOnlyTopicWasPublished(t *testing.T) {
+	a, original := newSquashTestApp(t)
+	fakeSquashOpenCode(t)
+	remote := t.TempDir()
+	squashTestGit(t, a, "init", "--bare", "-b", "master", remote)
+	squashTestGit(t, a, "remote", "add", "origin", remote)
+	squashTestGit(t, a, "push", "origin", "feature")
+	squashTestGit(t, a, "switch", "master")
+	squashTestGit(t, a, "merge", "--ff-only", "feature")
+	a.Config.PushCommand = config.DefaultPushCommand
+
+	require.ErrorContains(t, a.RunSquash(t.Context(), "HEAD~2"), "default branch")
+	require.Equal(t, original, squashTestGit(t, a, "rev-parse", "HEAD"))
+}
+
+func TestSquashProtectsSoleRemoteBranchWithoutTrackingHEAD(t *testing.T) {
+	a, original := newSquashTestApp(t)
+	fakeSquashOpenCode(t)
+	remote := t.TempDir()
+	squashTestGit(t, a, "init", "--bare", "-b", "feature", remote)
+	squashTestGit(t, a, "remote", "add", "origin", remote)
+	squashTestGit(t, a, "push", "origin", "feature")
+	a.Config.PushCommand = config.DefaultPushCommand
+
+	require.ErrorContains(t, a.RunSquash(t.Context(), ""), "default branch")
+	require.Equal(t, original, squashTestGit(t, a, "rev-parse", "HEAD"))
+}
+
+func TestSquashDoesNotOverwriteDestinationDefaultBranch(t *testing.T) {
+	a, original := newSquashTestApp(t)
+	fakeSquashOpenCode(t)
+	remote := t.TempDir()
+	squashTestGit(t, a, "init", "--bare", "-b", "master", remote)
+	squashTestGit(t, a, "remote", "add", "origin", remote)
+	squashTestGit(t, a, "push", "origin", "feature:master")
+	a.Config.PushCommand = "git push origin HEAD:master"
+	a.Config.SquashAutoPush = true
+
+	require.ErrorContains(t, a.RunSquash(t.Context(), ""), "default branch")
+	require.Equal(t, original, squashTestGit(t, a, "--git-dir="+remote, "rev-parse", "HEAD"))
+}
+
+func TestSquashAllowsOnlyPublishedTopicOnSecondaryRemote(t *testing.T) {
+	a, _ := newSquashTestApp(t)
+	fakeSquashOpenCode(t)
+	remote := t.TempDir()
+	squashTestGit(t, a, "init", "--bare", "-b", "master", remote)
+	squashTestGit(t, a, "remote", "add", "upstream", remote)
+	squashTestGit(t, a, "push", "upstream", "feature")
+	a.Config.PushCommand = "git push upstream HEAD"
+	a.Config.SquashAutoPush = true
+
+	require.NoError(t, a.RunSquash(t.Context(), ""))
+	require.Equal(t, "1", squashTestGit(t, a, "rev-list", "--count", "master..HEAD"))
+	require.Equal(t, squashTestGit(t, a, "rev-parse", "HEAD"), squashTestGit(t, a, "--git-dir="+remote, "rev-parse", "feature"))
+}
+
+func TestSquashStopsWhenCheckoutChangesDuringGeneration(t *testing.T) {
+	for _, action := range []string{"switch master", "add late.txt"} {
+		t.Run(action, func(t *testing.T) {
+			a, original := newSquashTestApp(t)
+			fakeSquashOpenCode(t)
+			repo := a.GitClient.(*git.ExecGitClient).RepoPath
+			base := squashTestGit(t, a, "rev-parse", "master")
+			t.Setenv("SQUASH_REPO", repo)
+			t.Setenv("SQUASH_ACTION", action)
+			err := a.RunSquash(context.Background(), "")
+			require.ErrorContains(t, err, "changed")
+			require.Equal(t, base, squashTestGit(t, a, "rev-parse", "master"))
+			require.Equal(t, original, squashTestGit(t, a, "rev-parse", "feature"))
+			if action == "add late.txt" {
+				require.Equal(t, "late.txt", squashTestGit(t, a, "diff", "--cached", "--name-only"))
+			}
+		})
+	}
 }
 
 func TestRunSquashAutoPushRequiresIntegratedRemoteTip(t *testing.T) {
@@ -99,8 +207,26 @@ func TestRunSquashCommitFailureRestoresBranch(t *testing.T) {
 	assert.Empty(t, squashTestGit(t, a, "status", "--porcelain"))
 }
 
+func TestCommitDoesNotPushAnotherCheckout(t *testing.T) {
+	a, _ := newSquashTestApp(t)
+	fakeSquashOpenCode(t)
+	a.Config.PushCommand = config.DefaultPushCommand
+	a.Config.AutoPush = true
+	remote := t.TempDir()
+	squashTestGit(t, a, "init", "--bare", "-b", "master", remote)
+	squashTestGit(t, a, "remote", "add", "origin", remote)
+	hooks := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(hooks, "post-commit"), []byte("#!/bin/sh\ngit switch -q master\n"), 0o700))
+	squashTestGit(t, a, "config", "core.hooksPath", hooks)
+	squashTestGit(t, a, "rm", "one.txt")
+	require.ErrorContains(t, a.Run(t.Context()), "not pushing")
+	require.Empty(t, squashTestGit(t, a, "--git-dir="+remote, "for-each-ref", "refs/heads"))
+}
+
 func newSquashTestApp(t *testing.T) (*App, string) {
 	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	repo := t.TempDir()
 	a := NewApp(config.Config{
 		MainProvider:          config.ProviderOpenCodeCLI,
@@ -135,7 +261,17 @@ func fakeSquashOpenCode(t *testing.T) {
 	}
 	bin := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(bin, "opencode"), []byte(`#!/bin/sh
+if [ -n "$SQUASH_REPO" ]; then
+	cd "$SQUASH_REPO" || exit 1
+	if [ "$SQUASH_ACTION" = 'add late.txt' ]; then
+		echo late > late.txt
+		git add late.txt || exit 1
+	else
+		git switch master || exit 1
+	fi
+fi
 printf '%s\n' '{"type":"text","part":{"type":"text","text":"feat: squash branch"}}'
 `), 0o700))
+	t.Setenv("SQUASH_REPO", "")
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 }

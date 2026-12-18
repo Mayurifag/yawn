@@ -48,7 +48,7 @@ func (c *geminiClient) GenerateCommitMessageStream(ctx context.Context, systemPr
 		},
 		Stream:      true,
 		Temperature: 0,
-	}, nil, parseGeminiChatEvent)
+	})
 }
 
 func parseGeminiChatEvent(data []byte) (string, bool, error) {

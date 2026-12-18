@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"path"
 	"strings"
+
+	"github.com/Mayurifag/yawn/internal/config"
 )
 
 type fileCategory int
@@ -60,6 +62,7 @@ var lockfileBasenames = map[string]struct{}{
 	"Pipfile.lock":      {},
 	"poetry.lock":       {},
 	"mix.lock":          {},
+	"bun.lock":          {},
 	"bun.lockb":         {},
 	"Podfile.lock":      {},
 }
@@ -67,41 +70,29 @@ var lockfileBasenames = map[string]struct{}{
 var encryptedSuffixes = []string{".ejson", ".age", ".gpg", ".enc"}
 
 func parseNumstatEntries(output string) []numstatEntry {
-	var entries []numstatEntry
-	for _, record := range splitNumstatRecords(output) {
-		parts := strings.SplitN(record, "\t", 3)
-		if len(parts) != 3 {
+	entries := make([]numstatEntry, 0, strings.Count(output, "\x00"))
+	for record := range strings.SplitSeq(output, "\x00") {
+		additions, rest, _ := strings.Cut(record, "\t")
+		deletions, name, ok := strings.Cut(rest, "\t")
+		if !ok {
 			continue
 		}
 		entries = append(entries, numstatEntry{
-			additions: parts[0],
-			deletions: parts[1],
-			binary:    parts[0] == "-" && parts[1] == "-",
-			path:      parts[2],
+			additions: additions,
+			deletions: deletions,
+			binary:    additions == "-" && deletions == "-",
+			path:      name,
 		})
 	}
 	return entries
 }
 
-func splitNumstatRecords(output string) []string {
-	var records []string
-	for _, r := range strings.Split(output, "\x00") {
-		if r == "" {
-			continue
-		}
-		records = append(records, r)
-	}
-	return records
-}
-
-func classifyEntry(e numstatEntry, attrs map[string]string) fileCategory {
-	if v := attrs["yawn"]; v == "skip" || v == "set" || v == "true" {
+func classifyEntry(e numstatEntry) fileCategory {
+	base := path.Base(e.path)
+	if strings.EqualFold(base, config.ProjectConfigName) ||
+		(strings.EqualFold(base, config.UserConfigFileName) && strings.EqualFold(path.Base(path.Dir(e.path)), config.UserConfigDirName)) {
 		return catSkipped
 	}
-	if attrs["filter"] == "git-crypt" || attrs["diff"] == "git-crypt" {
-		return catGitCrypt
-	}
-	base := path.Base(e.path)
 	if _, ok := lockfileBasenames[base]; ok {
 		return catLockfile
 	}
@@ -139,18 +130,21 @@ func formatRedactedSummary(redacted []classifiedFile) string {
 	return b.String()
 }
 
-func parseCheckAttrOutput(output string) map[string]map[string]string {
-	result := map[string]map[string]string{}
-	parts := strings.Split(output, "\x00")
-	for i := 0; i+2 < len(parts); i += 3 {
-		path, attr, val := parts[i], parts[i+1], parts[i+2]
-		if path == "" {
-			continue
+func applyRedactionAttributes(categories map[string]fileCategory, output string) {
+	for output != "" {
+		name, rest, _ := strings.Cut(output, "\x00")
+		attr, rest, _ := strings.Cut(rest, "\x00")
+		value, rest, _ := strings.Cut(rest, "\x00")
+		output = rest
+		switch attr {
+		case "yawn":
+			if value == "skip" || value == "set" || value == "true" {
+				categories[name] = catSkipped
+			}
+		case "filter", "diff":
+			if categories[name] != catSkipped && (value == "git-crypt" || strings.HasPrefix(value, "git-crypt-")) {
+				categories[name] = catGitCrypt
+			}
 		}
-		if result[path] == nil {
-			result[path] = map[string]string{}
-		}
-		result[path][attr] = val
 	}
-	return result
 }

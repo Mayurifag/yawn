@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/Mayurifag/yawn/internal/ai"
@@ -11,6 +14,13 @@ import (
 )
 
 const maxCommitGenRetries = 3
+
+type generationKind int
+
+const (
+	commitMessage generationKind = iota
+	commitGroups
+)
 
 var errRequestTimeout = errors.New("request timeout")
 
@@ -22,46 +32,46 @@ func (a *App) newAIClient() (ai.Client, error) {
 	})
 }
 
-func (a *App) doGenerateStream(ctx context.Context, aiClient ai.Client, systemPrompt, userContent string) (string, error) {
-	spinner := ui.StartSpinner("Generating commit message...")
-	stream, err := aiClient.GenerateCommitMessageStream(ctx, systemPrompt, userContent)
-	ui.StopSpinner(spinner)
-
+func (a *App) doGenerateStream(ctx context.Context, aiClient ai.Client, kind generationKind, diff string) (string, error) {
+	prompt, status := a.Config.Prompt, "Generating commit message"
+	if kind == commitGroups {
+		prompt, status = GroupPrompt(prompt), "Grouping staged changes"
+	}
+	spinner := ui.StartSpinner(status)
+	stream, err := aiClient.GenerateCommitMessageStream(ctx, prompt, diff)
+	var message string
+	if err != nil {
+		ui.StopSpinner(spinner)
+	} else if kind == commitGroups {
+		message, err = stream.Collect(nil)
+		ui.StopSpinner(spinner)
+	} else {
+		ui.StopSpinner(spinner)
+		ui.PrintInfo("Generated commit message:")
+		message, err = stream.Collect(func(chunk string) { fmt.Print(chunk) })
+		fmt.Println()
+	}
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
 			return "", fmt.Errorf("provider request timed out after %s: %w: %w", a.Config.GetRequestTimeout(), errRequestTimeout, err)
 		}
-		return "", fmt.Errorf("failed to start commit message generation: %w", err)
-	}
-
-	ui.PrintInfo("Generated commit message:")
-	message, err := stream.Collect(func(chunk string) { fmt.Print(chunk) })
-	fmt.Println()
-	if err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
-			return "", fmt.Errorf("provider request timed out after %s: %w: %w", a.Config.GetRequestTimeout(), errRequestTimeout, err)
-		}
-		return "", fmt.Errorf("error receiving commit message stream: %w", err)
-	}
-	if message == "" {
-		return "", fmt.Errorf("empty commit message received from AI provider")
+		return "", fmt.Errorf("generating commit message: %w", err)
 	}
 	return message, nil
 }
 
-func (a *App) generateCommitMessageAndStream(ctx context.Context, aiClient ai.Client, systemPrompt, userContent string) (string, error) {
-	var lastErr error
-	for attempt := range maxCommitGenRetries {
-		msg, err := a.doGenerateStream(ctx, aiClient, systemPrompt, userContent)
+func (a *App) generate(ctx context.Context, aiClient ai.Client, kind generationKind, diff string) (string, error) {
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	for attempt := 1; ; attempt++ {
+		msg, err := a.doGenerateStream(ctx, aiClient, kind, diff)
 		if err == nil {
-			return msg, nil
+			return msg, ctx.Err()
 		}
-		lastErr = err
-		isRetryable := ai.IsTransientError(err) || errors.Is(err, errRequestTimeout)
-		if !isRetryable || attempt == maxCommitGenRetries-1 || ctx.Err() != nil {
-			return "", err
+		if attempt == maxCommitGenRetries || ctx.Err() != nil || !ai.IsTransientError(err) {
+			return msg, err
 		}
-		pause := time.Duration(attempt+1) * time.Second
+		pause := time.Duration(attempt) * time.Second
 		ui.PrintInfo(fmt.Sprintf("Retrying in %s... (attempt %d/%d)", pause, attempt+1, maxCommitGenRetries))
 		select {
 		case <-time.After(pause):
@@ -69,5 +79,4 @@ func (a *App) generateCommitMessageAndStream(ctx context.Context, aiClient ai.Cl
 			return "", ctx.Err()
 		}
 	}
-	return "", lastErr
 }

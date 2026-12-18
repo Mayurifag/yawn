@@ -24,9 +24,15 @@ type PushTarget struct {
 type PushPlan struct {
 	Target        PushTarget
 	Head          string
+	Tree          string
 	RemoteHead    string
 	LocalCommits  []string
 	RemoteCommits []string
+}
+
+func (p *PushPlan) SamePush(other *PushPlan) bool {
+	return p.Head == other.Head && p.Target.LocalBranch == other.Target.LocalBranch &&
+		p.Target.Remote == other.Target.Remote && p.Target.URL == other.Target.URL && p.Target.Branch == other.Target.Branch
 }
 
 func (c *ExecGitClient) ResolvePushTarget(command string) (PushTarget, error) {
@@ -50,6 +56,9 @@ func (c *ExecGitClient) ResolvePushTarget(command string) (PushTarget, error) {
 			return PushTarget{}, err
 		}
 	}
+	if strings.Contains(target.Remote, "://") {
+		return PushTarget{}, fmt.Errorf("push_command requires a named Git remote, not a URL")
+	}
 	if len(positional) == 2 {
 		if err := target.setRefspec(positional[1]); err != nil {
 			return PushTarget{}, err
@@ -65,15 +74,22 @@ func (c *ExecGitClient) ResolvePushTarget(command string) (PushTarget, error) {
 }
 
 func (c *ExecGitClient) pushURL(remote string) (string, error) {
-	value, err := c.runGitCommand("remote", "get-url", "--push", "--all", remote)
+	value, err := c.runGitCommandRaw("remote", "get-url", "--push", "--all", remote)
 	if err != nil {
 		return "", err
 	}
+	value = strings.TrimSuffix(value, "\n")
 	if value == "" || strings.Contains(value, "\n") {
 		return "", fmt.Errorf("remote %q must have exactly one push URL", remote)
 	}
-	if parsed, err := url.Parse(value); err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.User != nil {
-		return "", fmt.Errorf("push URLs must not embed credentials; use SSH or a Git credential helper")
+	if strings.Contains(value, "://") {
+		parsed, err := url.Parse(value)
+		if err != nil || (IsHTTPSRemoteURL(value) && parsed.User != nil) {
+			return "", fmt.Errorf("use a valid push URL without embedded credentials; use SSH or a Git credential helper")
+		}
+		if _, hasPassword := parsed.User.Password(); hasPassword {
+			return "", fmt.Errorf("push URLs must not embed passwords")
+		}
 	}
 	return value, nil
 }
@@ -139,28 +155,24 @@ func (c *ExecGitClient) PreparePush(command string) (*PushPlan, error) {
 	if err != nil {
 		return nil, err
 	}
-	head, err := c.GetLastCommitHash()
+	tip, err := c.runGitCommand("log", "-1", "--no-show-signature", "--no-notes", "--no-color", "--format=%H %T", "refs/heads/"+target.LocalBranch, "--")
 	if err != nil {
 		return nil, err
+	}
+	head, tree, ok := strings.Cut(tip, " ")
+	if !ok {
+		return nil, fmt.Errorf("cannot determine the local branch tip")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), NetworkPushTimeout)
 	defer cancel()
 	ref := "refs/heads/" + target.Branch
 	out, err := c.runGitCommandContext(ctx, "", "ls-remote", "--exit-code", "--symref", target.URL, "HEAD", ref)
-	plan := &PushPlan{Target: target, Head: head}
+	plan := &PushPlan{Target: target, Head: head, Tree: tree}
 	var gitErr *GitError
 	if err != nil && (!errors.As(err, &gitErr) || gitErr.ExitCode != 2) {
 		return nil, fmt.Errorf("cannot inspect push destination: %w", err)
 	}
-	for _, line := range strings.Split(out, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 3 && fields[0] == "ref:" && fields[2] == "HEAD" {
-			plan.Target.DefaultBranch = strings.TrimPrefix(fields[1], "refs/heads/")
-		}
-		if len(fields) == 2 && fields[1] == ref {
-			plan.RemoteHead = fields[0]
-		}
-	}
+	plan.readRemoteRefs(out, ref)
 	if plan.RemoteHead == "" {
 		plan.LocalCommits, err = c.getCommitList(head, "--not", "--remotes="+target.Remote)
 		return plan, err
@@ -174,6 +186,18 @@ func (c *ExecGitClient) PreparePush(command string) (*PushPlan, error) {
 	}
 	plan.RemoteCommits, err = c.getCommitList(head + ".." + plan.RemoteHead)
 	return plan, err
+}
+
+func (p *PushPlan) readRemoteRefs(out, ref string) {
+	for line := range strings.SplitSeq(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 3 && fields[0] == "ref:" && fields[2] == "HEAD" {
+			p.Target.DefaultBranch = strings.TrimPrefix(fields[1], "refs/heads/")
+		}
+		if len(fields) == 2 && fields[1] == ref {
+			p.RemoteHead = fields[0]
+		}
+	}
 }
 
 func (c *ExecGitClient) IsAncestor(ancestor, descendant string) (bool, error) {
@@ -193,7 +217,7 @@ func (c *ExecGitClient) Push(plan *PushPlan, force bool) (string, error) {
 	if currentURL != plan.Target.URL {
 		return "", fmt.Errorf("push URL changed since preview; inspect the destination again before pushing")
 	}
-	args := append([]string{"push"}, plan.Target.options...)
+	args := append([]string{"push", "--no-follow-tags", "--recurse-submodules=no"}, plan.Target.options...)
 	ref := "refs/heads/" + plan.Target.Branch
 	if force || plan.Target.Force {
 		args = append(args, "--force-with-lease="+ref+":"+plan.RemoteHead)
@@ -202,6 +226,7 @@ func (c *ExecGitClient) Push(plan *PushPlan, force bool) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), NetworkPushTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.WaitDelay = pipeWaitDelay
 	cmd.Dir = c.RepoPath
 	cmd.Stdin = os.Stdin
 	output, err := cmd.CombinedOutput()
