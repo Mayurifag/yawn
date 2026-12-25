@@ -207,20 +207,45 @@ func TestRunSquashCommitFailureRestoresBranch(t *testing.T) {
 	assert.Empty(t, squashTestGit(t, a, "status", "--porcelain"))
 }
 
-func TestCommitDoesNotPushAnotherCheckout(t *testing.T) {
-	a, _ := newSquashTestApp(t)
+func TestCommitDoesNotPushUnreviewedHistory(t *testing.T) {
+	for _, action := range []string{
+		"git switch -q master",
+		"git -c core.hooksPath=/dev/null commit -q --allow-empty -m extra",
+		`git update-ref HEAD "$(git commit-tree HEAD^{tree} -p HEAD^ -p HEAD -m extra)"`,
+	} {
+		t.Run(action, func(t *testing.T) {
+			a, _ := newSquashTestApp(t)
+			fakeSquashOpenCode(t)
+			a.Config.PushCommand = config.DefaultPushCommand
+			a.Config.AutoPush = true
+			remote := t.TempDir()
+			squashTestGit(t, a, "init", "--bare", "-b", "master", remote)
+			squashTestGit(t, a, "remote", "add", "origin", remote)
+			hooks := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(hooks, "post-commit"), []byte("#!/bin/sh\n"+action+"\n"), 0o700))
+			squashTestGit(t, a, "config", "core.hooksPath", hooks)
+			squashTestGit(t, a, "rm", "one.txt")
+			require.ErrorContains(t, a.Run(t.Context()), "not pushing")
+			require.Empty(t, squashTestGit(t, a, "--git-dir="+remote, "for-each-ref", "refs/heads"))
+		})
+	}
+}
+
+func TestCommitPushesReviewedMerge(t *testing.T) {
+	a, feature := newSquashTestApp(t)
 	fakeSquashOpenCode(t)
 	a.Config.PushCommand = config.DefaultPushCommand
 	a.Config.AutoPush = true
 	remote := t.TempDir()
 	squashTestGit(t, a, "init", "--bare", "-b", "master", remote)
 	squashTestGit(t, a, "remote", "add", "origin", remote)
-	hooks := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(hooks, "post-commit"), []byte("#!/bin/sh\ngit switch -q master\n"), 0o700))
-	squashTestGit(t, a, "config", "core.hooksPath", hooks)
-	squashTestGit(t, a, "rm", "one.txt")
-	require.ErrorContains(t, a.Run(t.Context()), "not pushing")
-	require.Empty(t, squashTestGit(t, a, "--git-dir="+remote, "for-each-ref", "refs/heads"))
+	squashTestGit(t, a, "tag", "-a", "reviewed", "-m", "reviewed")
+	squashTestGit(t, a, "switch", "master")
+	base := squashTestGit(t, a, "rev-parse", "HEAD")
+	squashTestGit(t, a, "merge", "--no-ff", "--no-commit", "reviewed")
+	squashTestGit(t, a, "rm", "-f", "one.txt")
+	require.NoError(t, a.Run(t.Context()))
+	require.Equal(t, base+" "+feature, squashTestGit(t, a, "--git-dir="+remote, "log", "-1", "--format=%P"))
 }
 
 func newSquashTestApp(t *testing.T) (*App, string) {

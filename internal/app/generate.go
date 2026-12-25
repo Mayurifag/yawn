@@ -22,8 +22,6 @@ const (
 	commitGroups
 )
 
-var errRequestTimeout = errors.New("request timeout")
-
 func (a *App) newAIClient() (ai.Client, error) {
 	return ai.NewClient(a.Config, func(err error) {
 		provider := a.Config.GetFallbackProvider()
@@ -40,20 +38,18 @@ func (a *App) doGenerateStream(ctx context.Context, aiClient ai.Client, kind gen
 	spinner := ui.StartSpinner(status)
 	stream, err := aiClient.GenerateCommitMessageStream(ctx, prompt, diff)
 	var message string
-	if err != nil {
-		ui.StopSpinner(spinner)
-	} else if kind == commitGroups {
+	if err == nil && kind == commitGroups {
 		message, err = stream.Collect(nil)
-		ui.StopSpinner(spinner)
-	} else {
-		ui.StopSpinner(spinner)
+	}
+	ui.StopSpinner(spinner)
+	if err == nil && kind == commitMessage {
 		ui.PrintInfo("Generated commit message:")
 		message, err = stream.Collect(func(chunk string) { fmt.Print(chunk) })
 		fmt.Println()
 	}
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
-			return "", fmt.Errorf("provider request timed out after %s: %w: %w", a.Config.GetRequestTimeout(), errRequestTimeout, err)
+			return "", fmt.Errorf("provider request timed out after %s: %w", a.Config.GetRequestTimeout(), err)
 		}
 		return "", fmt.Errorf("generating commit message: %w", err)
 	}

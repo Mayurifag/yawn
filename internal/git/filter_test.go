@@ -88,7 +88,7 @@ func TestClassifyEntry(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := classifyEntry(tt.entry)
+			got := classifyEntry("repo", tt.entry)
 			assert.Equal(t, tt.want, got)
 		})
 	}

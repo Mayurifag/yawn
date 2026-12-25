@@ -64,11 +64,15 @@ previewed lease, not a blind force push. Other options, shell quoting, multiple 
 push URLs, and custom lease values are rejected. HTTPS URLs must use a credential helper rather than embedded
 credentials.
 
-Push inspection contacts the destination and fetches its tip without changing tracking refs or FETCH_HEAD. If inspection
-fails, yawn does not push. The source commit and force-push lease stay fixed across retries. An unpublished branch can
-be pushed without configuring an upstream first. Pushes use the named remote, preserving its settings and the remote
-name passed to pre-push hooks. A changed push URL requires a new preview. PR lookup only returns open PRs from the push
-repository. For a renamed destination branch, PR links use the local branch's parent as the base.
+Push inspection always contacts the destination. If the destination tip matches the local tip or its only parent,
+yawn skips the fetch. Otherwise, it fetches the destination tip if one exists. Inspection leaves tracking refs and
+`FETCH_HEAD` unchanged. If inspection fails, yawn does not push. The source commit and force-push lease stay fixed
+across retries.
+
+You can push an unpublished branch without configuring an upstream first. Pushes use the named remote, preserving
+its settings and the remote name passed to pre-push hooks. A changed push URL requires a new preview. PR lookup only
+returns open PRs from the push repository. For a renamed destination branch, PR links use the local branch's parent
+as the base.
 
 With `squash_auto_push`:
 

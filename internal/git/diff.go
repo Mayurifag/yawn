@@ -51,9 +51,12 @@ func (c *ExecGitClient) diffCategories(entries []numstatEntry, base string) (map
 	paths := make([]string, len(entries))
 	for i, entry := range entries {
 		paths[i] = entry.path
-		if category := classifyEntry(entry); category != catNormal {
+		if category := classifyEntry(c.RepoPath, entry); category != catNormal {
 			categories[entry.path] = category
 		}
+	}
+	if err := c.skipConfigFiles(categories, paths); err != nil {
+		return nil, err
 	}
 	sources := [][]string{nil, {"--cached"}}
 	if base != "" {

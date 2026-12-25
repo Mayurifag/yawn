@@ -118,10 +118,7 @@ func (a *App) generateAndCommitChanges(ctx context.Context) error {
 		return err
 	}
 	ui.PrintPreGenerationInfo(snapshot.BranchName(), diff.Additions, diff.Deletions, a.Config.GetModelLabel())
-	if err := a.commitSnapshot(ctx, snapshot, diff.Text); err != nil {
-		return err
-	}
-	return a.pushCommitted(snapshot, false)
+	return a.commitSnapshot(ctx, snapshot, diff.Text)
 }
 
 func (a *App) commitSnapshot(ctx context.Context, snapshot git.StagedSnapshot, diff string) error {
@@ -137,10 +134,10 @@ func (a *App) commitSnapshot(ctx context.Context, snapshot git.StagedSnapshot, d
 	if len(groups) > 1 {
 		done, err := a.GitClient.CommitGroups(ctx, snapshot, groups)
 		if err == nil {
-			ui.PrintSuccess(fmt.Sprintf("Successfully created %d commits.", done))
-			return nil
+			ui.PrintSuccess(fmt.Sprintf("Successfully created %d commits.", done.Count))
+			return a.pushCommitted(snapshot, pushExpectation{head: done.Head})
 		}
-		if err := a.handleSplitFailure(snapshot, done, err); err != nil {
+		if err := a.handleSplitFailure(snapshot, done.Count, err); err != nil {
 			return err
 		}
 	}
@@ -164,7 +161,11 @@ func (a *App) commitSnapshot(ctx context.Context, snapshot git.StagedSnapshot, d
 	}
 	ui.PrintSuccess("Successfully committed changes.")
 
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	parents := strings.TrimSpace(snapshot.Head + " " + snapshot.MergeHeads)
+	return a.pushCommitted(snapshot, pushExpectation{parents: parents})
 }
 
 func printLinks(links git.PushResult) {

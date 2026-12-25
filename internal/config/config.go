@@ -40,6 +40,7 @@ type Config struct {
 	MainProvider          string                    `toml:"main_provider"`
 	FallbackProvider      string                    `toml:"fallback_provider"`
 	Providers             map[string]ProviderConfig `toml:"providers"`
+	ConfigFiles           []string                  `toml:"-"`
 	RequestTimeoutSeconds int                       `toml:"request_timeout_seconds"`
 	Prompt                string                    `toml:"prompt,multiline"`
 	AutoStage             bool                      `toml:"auto_stage"`

@@ -183,9 +183,16 @@ func (a *App) RunSquash(ctx context.Context, baseRef string) error {
 	if err := a.ensureAPIKey(); err != nil {
 		return err
 	}
+	parents := base
+	if count == 1 {
+		parents, err = a.GitClient.CommitParents(snapshot.Head)
+		if err != nil {
+			return err
+		}
+	}
 	if err := a.prepareSquash(ctx, &snapshot, base, count, action); err != nil {
 		return err
 	}
 	ui.PrintSuccess("Successfully committed changes.")
-	return a.pushCommitted(snapshot, true)
+	return a.pushCommitted(snapshot, pushExpectation{parents: parents, squash: true})
 }

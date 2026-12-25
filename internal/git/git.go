@@ -26,7 +26,7 @@ var (
 type GitClient interface {
 	SnapshotStaged() (StagedSnapshot, error)
 	CheckStagedSnapshot(StagedSnapshot) error
-	CommitGroups(context.Context, StagedSnapshot, []CommitGroup) (int, error)
+	CommitGroups(context.Context, StagedSnapshot, []CommitGroup) (GroupResult, error)
 	HasStagedChanges() (bool, error)
 	StagedDiff(base string) (Diff, error)
 	StageChanges() error
@@ -34,6 +34,7 @@ type GitClient interface {
 	AmendCommit(message string) error
 	ResolvePushTarget(command string) (PushTarget, error)
 	PreparePush(command string) (*PushPlan, error)
+	CommitParents(head string) (string, error)
 	Push(plan *PushPlan, force bool) (string, error)
 	IsAncestor(ancestor, descendant string) (bool, error)
 	HasRemotes() (bool, error)
@@ -51,8 +52,9 @@ type GitClient interface {
 }
 
 type ExecGitClient struct {
-	RepoPath  string
-	indexFile string
+	RepoPath    string
+	ConfigFiles []string
+	indexFile   string
 }
 
 func NewExecGitClient() (*ExecGitClient, error) {
@@ -256,8 +258,10 @@ func (c *ExecGitClient) SetRemoteURL(remote, newURL string) error {
 	return nil
 }
 
+const commitSummaryFormat = "%ad - %an - %s"
+
 func (c *ExecGitClient) getCommitList(revisions ...string) ([]string, error) {
-	args := append([]string{"log", "--format=%ad - %an - %s", "--date=short"}, revisions...)
+	args := append([]string{"log", "--format=" + commitSummaryFormat, "--date=short"}, revisions...)
 	output, err := c.runGitCommand(args...)
 	if err != nil {
 		return nil, err

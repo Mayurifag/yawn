@@ -63,6 +63,7 @@ func TestGenerateTimeoutPreservesProviderError(t *testing.T) {
 
 	_, err := a.doGenerateStream(context.Background(), client, commitMessage, "")
 
-	require.ErrorIs(t, err, errRequestTimeout)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.ErrorContains(t, err, "timed out after 30s")
 	assert.ErrorIs(t, err, providerErr)
 }

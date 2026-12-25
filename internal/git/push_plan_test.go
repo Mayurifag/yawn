@@ -38,6 +38,44 @@ func TestPushUnpublishedBranchAndSetUpstream(t *testing.T) {
 	assert.Equal(t, "refs/heads/feature", runTestGit(t, repo, "config", "branch.feature.merge"))
 }
 
+func TestPushPreviewUsesAdvertisedTipWithStaleTrackingRef(t *testing.T) {
+	repo, remote, client := newPushTestRepo(t)
+	runTestGit(t, remote, "symbolic-ref", "HEAD", "refs/heads/master")
+	head := runTestGit(t, repo, "rev-parse", "HEAD")
+	base := runTestGit(t, repo, "rev-parse", "HEAD^")
+	runTestGit(t, repo, "update-ref", "refs/remotes/origin/master", head)
+
+	const command = "git push origin HEAD:master"
+	plan, err := client.PreparePush(command)
+	require.NoError(t, err)
+	require.Equal(t, base, plan.RemoteHead)
+	require.Equal(t, []string{runTestGit(t, repo, "log", "-1", "--format=%ad - %an - %s", "--date=short")}, plan.LocalCommits)
+	require.Empty(t, plan.RemoteCommits)
+
+	runTestGit(t, repo, "push", remote, "HEAD:refs/heads/master")
+	runTestGit(t, repo, "update-ref", "refs/remotes/origin/master", base)
+	plan, err = client.PreparePush(command)
+	require.NoError(t, err)
+	require.Equal(t, head, plan.RemoteHead)
+	require.Equal(t, head, plan.Head)
+	require.Equal(t, runTestGit(t, repo, "rev-parse", "HEAD^{tree}"), plan.Tree)
+	require.Equal(t, "master", plan.Target.DefaultBranch)
+	require.Empty(t, plan.LocalCommits)
+	require.Empty(t, plan.RemoteCommits)
+	require.Equal(t, base, runTestGit(t, repo, "rev-parse", "origin/master"))
+}
+
+func TestPushPreviewIncludesMergedCommitsWhenDestinationIsFirstParent(t *testing.T) {
+	repo, _, client := newPushTestRepo(t)
+	runTestGit(t, repo, "switch", "master")
+	runTestGit(t, repo, "merge", "--no-ff", "-m", "merge feature", "feature")
+
+	plan, err := client.PreparePush("git push origin HEAD")
+	require.NoError(t, err)
+	require.Len(t, plan.LocalCommits, 2)
+	require.Empty(t, plan.RemoteCommits)
+}
+
 func TestPushOnlyPublishesTheExactBranch(t *testing.T) {
 	repo, remote, client := newPushTestRepo(t)
 	runTestGit(t, repo, "switch", "-c", "heads/review")

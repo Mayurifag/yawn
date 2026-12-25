@@ -45,6 +45,7 @@ func loadRepository(flags config.CLIFlags) (*git.ExecGitClient, config.Config, e
 	if err != nil {
 		return nil, config.Config{}, fmt.Errorf("loading configuration: %w", err)
 	}
+	gitClient.ConfigFiles = cfg.ConfigFiles
 	return gitClient, cfg, nil
 }
 

@@ -1,64 +1,46 @@
-.PHONY: all build install install-release uninstall clean ci fmt check-fmt vet lint test test-race coverage release rerelease _create_tag
+.PHONY: all build install install-release uninstall clean ci fmt check-fmt vet lint test test-race coverage release rerelease
 
-# Variables
-APP_NAME := yawn
-INSTALL_NAME := yawn-debug
-CMD_PATH := ./cmd/$(APP_NAME)
-# Append .exe on Windows
 ifeq ($(OS),Windows_NT)
-INSTALL_NAME := $(INSTALL_NAME).exe
-APP_NAME := $(APP_NAME).exe
+EXE := .exe
 endif
+APP_NAME := yawn$(EXE)
+INSTALL_NAME := yawn-debug$(EXE)
 export OUTPUT_DIR ?= $(CURDIR)
 GOBIN ?= $(HOME)/.local/bin
-# Normalize Windows-style paths (e.g. from GOBIN env var set by mise on Windows)
-override GOBIN := $(shell cygpath -u '$(GOBIN)' 2>/dev/null || echo '$(GOBIN)')
+quoted_bin := '$(subst ','"'"',$(GOBIN))'
+install install-release uninstall: export INSTALL_DIR := $(shell cygpath -u $(quoted_bin) 2>/dev/null || printf '%s' $(quoted_bin))
 VERSION ?= $(shell git describe --tags --abbrev=0 2>/dev/null || echo "dev")
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "")
-LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)
+build install: export LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)
 
-# Go commands
 GO := go
-GOBUILD := $(GO) build
-GOCLEAN := $(GO) clean
-GOFMT := $(GO) fmt
-GOLINT := $(GO) tool golangci-lint run
-GOTEST := $(GO) test
-GOTOOL := $(GO) tool
 
-# Default target
 all: build
 
-# Build the application
 build:
-	$(GOBUILD) -ldflags="$(LDFLAGS)" -o "$${OUTPUT_DIR:?}/$(APP_NAME)" $(CMD_PATH)
+	$(GO) build -ldflags="$$LDFLAGS" -o "$${OUTPUT_DIR:?}/$(APP_NAME)" ./cmd/yawn
 
-# Install the application to GOBIN
 install: ci
-	@echo "==> Installing $(INSTALL_NAME) to $(GOBIN)..."
-	@mkdir -p $(GOBIN)
-	$(GOBUILD) -ldflags="$(LDFLAGS)" -o $(GOBIN)/$(INSTALL_NAME) $(CMD_PATH)
+	@mkdir -p -- "$${INSTALL_DIR:?}"
+	$(GO) build -ldflags="$$LDFLAGS" -o "$${INSTALL_DIR:?}/$(INSTALL_NAME)" ./cmd/yawn
 
-# Install latest release via mise
 install-release:
+	@: "$${INSTALL_DIR:?}"
 	@sh scripts/install-release.sh
 	@"$(MAKE)" --no-print-directory uninstall
 
-# Uninstall the application from GOBIN
 uninstall:
-	@echo "==> Uninstalling yawn-debug from $(GOBIN)..."
-	@rm -f "$(GOBIN)/yawn-debug" "$(GOBIN)/yawn-debug.exe"
+	@rm -f -- "$${INSTALL_DIR:?}/yawn-debug" "$${INSTALL_DIR:?}/yawn-debug.exe"
 	mise reshim
 
-# Clean build artifacts
 clean:
-	$(GOCLEAN)
+	$(GO) clean
 	rm -f -- "$${OUTPUT_DIR:?}/$(APP_NAME)" coverage.out
 
 ci: check-fmt vet lint test
 
 fmt:
-	$(GOFMT) ./...
+	$(GO) fmt ./...
 
 check-fmt:
 	@set -e; files=$$(gofmt -l cmd internal); \
@@ -67,28 +49,18 @@ check-fmt:
 vet:
 	$(GO) vet ./...
 
-# Lint code
 lint:
-	$(GOLINT) ./...
+	$(GO) tool golangci-lint run ./...
 
-# Run tests
 test:
-	$(GOTEST) ./...
+	$(GO) test ./...
 
 test-race:
-	$(GOTEST) -race -cover ./...
+	$(GO) test -race -cover ./...
 
-# Run tests with coverage report
 coverage:
-	$(GOTEST) -v -race -coverprofile=coverage.out -covermode=atomic ./...
-	$(GOTOOL) cover -html=coverage.out
-
-# Internal function to create and push a tag
-_create_tag:
-	@test -n "$$TAG" || { echo "Error: TAG variable is required"; exit 1; }
-	@echo "Creating tag: $$TAG"
-	@git tag -a "$$TAG" -m "Release $$TAG"
-	@git push origin "$$TAG"
+	$(GO) test -v -race -coverprofile=coverage.out -covermode=atomic ./...
+	$(GO) tool cover -html=coverage.out
 
 release rerelease: export MAKE := $(MAKE)
 

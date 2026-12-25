@@ -26,7 +26,8 @@ func TestCommitGroupsPreservesStagedAndUnstagedContent(t *testing.T) {
 	}
 	done, err := c.CommitGroups(t.Context(), snapshot, groups)
 	require.NoError(t, err)
-	require.Equal(t, 2, done)
+	require.Equal(t, 2, done.Count)
+	require.Equal(t, runTestGit(t, repo, "rev-parse", "HEAD"), done.Head)
 	require.Equal(t, "staged change", runTestGit(t, repo, "show", "HEAD~1:README.md"))
 	require.Equal(t, "another change", runTestGit(t, repo, "show", "HEAD:other.txt"))
 	require.Equal(t, "unstaged change", stringMustRead(t, filepath.Join(repo, "README.md")))
@@ -61,7 +62,7 @@ func TestCommitGroupsStopsAfterHookFailure(t *testing.T) {
 		{Message: "feat: second", Files: []string{"other.txt"}},
 	})
 	require.ErrorContains(t, err, "commit 2 failed")
-	require.Equal(t, 1, done)
+	require.Equal(t, 1, done.Count)
 	require.Equal(t, "docs: first", runTestGit(t, repo, "log", "-1", "--format=%s"))
 	require.Equal(t, "other.txt", runTestGit(t, repo, "diff", "--cached", "--name-only"))
 	require.Equal(t, "second", runTestGit(t, repo, "show", ":other.txt"))
@@ -87,7 +88,7 @@ func TestCommitGroupsStopsIfHookChangesReviewedTree(t *testing.T) {
 		{Message: "feat: second", Files: []string{"other.txt"}},
 	})
 	require.ErrorContains(t, err, "differs from the reviewed group")
-	require.Equal(t, 1, done)
+	require.Equal(t, 1, done.Count)
 	require.Equal(t, "second", runTestGit(t, repo, "show", ":other.txt"))
 	require.Equal(t, "unstaged hook content", stringMustRead(t, filepath.Join(repo, "other.txt")))
 	require.Equal(t, "unstaged hook content", runTestGit(t, repo, "show", "HEAD:other.txt"))
@@ -130,7 +131,7 @@ func TestCommitGroupsRejectsPathsPulledIntoEarlierGroup(t *testing.T) {
 		{Message: "docs: add index and other", Files: []string{"README.md/index", "other.txt"}},
 	})
 	require.ErrorContains(t, err, "group 1")
-	require.Zero(t, done)
+	require.Zero(t, done.Count)
 	require.Equal(t, "initial", runTestGit(t, repo, "log", "-1", "--format=%s"))
 	require.Equal(t, snapshot.Tree, runTestGit(t, repo, "write-tree"))
 }
@@ -148,7 +149,7 @@ func TestCommitGroupsWithDeletionAndLiteralPath(t *testing.T) {
 		{Message: "feat: add literal path", Files: []string{":(glob)*.txt"}},
 	})
 	require.NoError(t, err)
-	require.Equal(t, 2, done)
+	require.Equal(t, 2, done.Count)
 	require.Equal(t, "literal path", runTestGit(t, repo, "show", "HEAD::(glob)*.txt"))
 	require.Empty(t, runTestGit(t, repo, "diff", "--cached", "--name-only"))
 }
@@ -170,7 +171,7 @@ func TestCommitGroupsOnUnbornBranch(t *testing.T) {
 		{Message: "second", Files: []string{"second"}},
 	})
 	require.NoError(t, err)
-	require.Equal(t, 2, done)
+	require.Equal(t, 2, done.Count)
 	require.Equal(t, "second\nfirst", runTestGit(t, repo, "log", "--format=%s"))
 	require.Equal(t, snapshot.Tree, runTestGit(t, repo, "rev-parse", "HEAD^{tree}"))
 }

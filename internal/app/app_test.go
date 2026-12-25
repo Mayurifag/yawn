@@ -103,7 +103,7 @@ func TestPreviewFailurePreventsPush(t *testing.T) {
 			return "", nil
 		},
 	})
-	require.ErrorIs(t, a.pushCommitted(git.StagedSnapshot{}, false), failure)
+	require.ErrorIs(t, a.pushCommitted(git.StagedSnapshot{}, pushExpectation{}), failure)
 }
 
 func TestAutoStageUntrackedChanges(t *testing.T) {

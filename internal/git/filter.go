@@ -2,7 +2,9 @@ package git
 
 import (
 	"fmt"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 
 	"github.com/Mayurifag/yawn/internal/config"
@@ -87,10 +89,39 @@ func parseNumstatEntries(output string) []numstatEntry {
 	return entries
 }
 
-func classifyEntry(e numstatEntry) fileCategory {
+func (c *ExecGitClient) skipConfigFiles(categories map[string]fileCategory, paths []string) error {
+	for _, file := range c.ConfigFiles {
+		if file == "" {
+			continue
+		}
+		absolute, err := filepath.Abs(file)
+		if err != nil {
+			return err
+		}
+		resolved, err := filepath.EvalSymlinks(absolute)
+		if os.IsNotExist(err) {
+			dir, dirErr := filepath.EvalSymlinks(filepath.Dir(absolute))
+			if os.IsNotExist(dirErr) {
+				continue
+			}
+			resolved, err = filepath.Join(dir, filepath.Base(absolute)), dirErr
+		}
+		if err != nil {
+			return fmt.Errorf("resolving config path: %w", err)
+		}
+		for _, name := range paths {
+			if strings.EqualFold(filepath.Join(c.RepoPath, name), resolved) {
+				categories[name] = catSkipped
+			}
+		}
+	}
+	return nil
+}
+
+func classifyEntry(repo string, e numstatEntry) fileCategory {
 	base := path.Base(e.path)
 	if strings.EqualFold(base, config.ProjectConfigName) ||
-		(strings.EqualFold(base, config.UserConfigFileName) && strings.EqualFold(path.Base(path.Dir(e.path)), config.UserConfigDirName)) {
+		(strings.EqualFold(base, config.UserConfigFileName) && strings.EqualFold(filepath.Base(filepath.Join(repo, path.Dir(e.path))), config.UserConfigDirName)) {
 		return catSkipped
 	}
 	if _, ok := lockfileBasenames[base]; ok {

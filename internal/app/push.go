@@ -137,7 +137,13 @@ func (a *App) confirmAndPush(plan *git.PushPlan, force, auto bool) error {
 	return a.doPush(plan, needsForce)
 }
 
-func (a *App) pushCommitted(snapshot git.StagedSnapshot, squash bool) error {
+type pushExpectation struct {
+	head    string
+	parents string
+	squash  bool
+}
+
+func (a *App) pushCommitted(snapshot git.StagedSnapshot, expected pushExpectation) error {
 	plan, err := a.preparePush()
 	if err != nil || plan == nil {
 		return err
@@ -145,7 +151,10 @@ func (a *App) pushCommitted(snapshot git.StagedSnapshot, squash bool) error {
 	if plan.Target.LocalBranch != snapshot.BranchName() || plan.Tree != snapshot.Tree {
 		return fmt.Errorf("not pushing: the branch or committed files differ from the reviewed changes; inspect HEAD")
 	}
-	if !squash {
+	if (expected.head != "" && plan.Head != expected.head) || (expected.head == "" && plan.Parents != expected.parents) {
+		return fmt.Errorf("not pushing: commit history changed; inspect HEAD")
+	}
+	if !expected.squash {
 		return a.confirmAndPush(plan, false, a.Config.AutoPush)
 	}
 	if len(plan.RemoteCommits) > 0 && plan.Target.Branch == plan.Target.DefaultBranch {

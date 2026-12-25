@@ -10,8 +10,34 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestPreviewSkipsConfigSymlinkTargets(t *testing.T) {
+	binary, _ := testCLI(t)
+	repo, git := newTestRepo(t)
+	home := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", home)
+	require.NoError(t, os.Symlink(repo, filepath.Join(home, "yawn")))
+	require.NoError(t, os.Symlink("project.toml", filepath.Join(repo, ".yawn.toml")))
+	for _, file := range []string{"config.toml", "project.toml"} {
+		require.NoError(t, os.WriteFile(filepath.Join(repo, file), []byte("[providers.gemini]\napi_key = \"synthetic-key\"\n"), 0600))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "public.toml"), []byte("public = true\n"), 0600))
+	git("add", ".")
+
+	cmd := exec.Command(binary, "preview")
+	cmd.Dir = repo
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+	require.Contains(t, string(out), "config.toml: skipped")
+	require.Contains(t, string(out), "project.toml: skipped")
+	require.Contains(t, string(out), "+public = true")
+	require.NotContains(t, string(out), "synthetic-key")
+}
+
 func TestPreviewStagedInputWithoutChangingRepository(t *testing.T) {
-	repo := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", home)
+	repo := filepath.Join(home, "yawn")
+	require.NoError(t, os.Mkdir(repo, 0700))
 	run := func(args ...string) string {
 		t.Helper()
 		cmd := exec.Command("git", args...)
@@ -21,8 +47,7 @@ func TestPreviewStagedInputWithoutChangingRepository(t *testing.T) {
 		return string(out)
 	}
 	run("init")
-	run("config", "user.name", "Test")
-	run("config", "user.email", "test@example.com")
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "config.toml"), []byte("[providers.gemini]\napi_key = \"synthetic-root-key\"\n"), 0600))
 	require.NoError(t, os.WriteFile(filepath.Join(repo, ".yawn.toml"), []byte("[providers.gemini]\napi_key = \"synthetic-project-key\"\n"), 0600))
 	require.NoError(t, os.Mkdir(filepath.Join(repo, "Yawn"), 0700))
 	require.NoError(t, os.WriteFile(filepath.Join(repo, "Yawn", "Config.toml"), []byte("[providers.gemini]\napi_key = \"synthetic-user-key\"\n"), 0600))
@@ -35,7 +60,6 @@ func TestPreviewStagedInputWithoutChangingRepository(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(repo, "untracked.txt"), []byte("untracked content\n"), 0600))
 	before := run("status", "--porcelain=v1")
 	beforeIndex := run("diff", "--cached", "--binary")
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("YAWN_PROMPT", "preview test prompt")
 	t.Chdir(repo)
 
@@ -57,6 +81,7 @@ func TestPreviewStagedInputWithoutChangingRepository(t *testing.T) {
 	require.Contains(t, text, "Yawn/Config.toml: skipped")
 	require.Contains(t, text, "Yawn/.YAWN.TOML: skipped")
 	require.NotContains(t, text, "synthetic-project-key")
+	require.NotContains(t, text, "synthetic-root-key")
 	require.NotContains(t, text, "synthetic-user-key")
 	require.NotContains(t, text, "synthetic-nested-key")
 	require.NotContains(t, text, "private lockfile contents")

@@ -99,9 +99,8 @@ func getUserConfigPath() (string, error) {
 	return filepath.Join(xdgConfigHome, UserConfigDirName, UserConfigFileName), nil
 }
 
-func loadUserConfig() (Config, toml.MetaData, error) {
-	userConfigPath, err := getUserConfigPath()
-	if err != nil {
+func loadUserConfig(userConfigPath string) (Config, toml.MetaData, error) {
+	if userConfigPath == "" {
 		return Config{}, toml.MetaData{}, nil
 	}
 
@@ -144,8 +143,7 @@ func findProjectConfig(startPath string) string {
 	return ""
 }
 
-func loadProjectConfig(projectPath string) (Config, toml.MetaData, error) {
-	projectConfigPath := findProjectConfig(projectPath)
+func loadProjectConfig(projectConfigPath string) (Config, toml.MetaData, error) {
 	if projectConfigPath == "" {
 		return Config{}, toml.MetaData{}, nil
 	}
@@ -244,7 +242,10 @@ func LoadConfig(projectPath string, flags CLIFlags) (Config, error) {
 		cfg.sources[field.Name] = "default"
 	}
 
-	userCfg, userMeta, err := loadUserConfig()
+	userPath, _ := getUserConfigPath()
+	projectConfigPath := findProjectConfig(projectPath)
+	cfg.ConfigFiles = []string{userPath, projectConfigPath}
+	userCfg, userMeta, err := loadUserConfig(userPath)
 	if err != nil {
 		return cfg, fmt.Errorf("failed to apply user configuration: %w", err)
 	}
@@ -252,7 +253,7 @@ func LoadConfig(projectPath string, flags CLIFlags) (Config, error) {
 		mergeConfig(&cfg, userCfg, userMeta, "user home config")
 	}
 
-	projectCfg, projectMeta, err := loadProjectConfig(projectPath)
+	projectCfg, projectMeta, err := loadProjectConfig(projectConfigPath)
 	if err != nil {
 		return cfg, fmt.Errorf("failed to apply project configuration: %w", err)
 	}

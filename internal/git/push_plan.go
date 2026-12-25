@@ -25,6 +25,7 @@ type PushPlan struct {
 	Target        PushTarget
 	Head          string
 	Tree          string
+	Parents       string
 	RemoteHead    string
 	LocalCommits  []string
 	RemoteCommits []string
@@ -155,11 +156,14 @@ func (c *ExecGitClient) PreparePush(command string) (*PushPlan, error) {
 	if err != nil {
 		return nil, err
 	}
-	tip, err := c.runGitCommand("log", "-1", "--no-show-signature", "--no-notes", "--no-color", "--format=%H %T", "refs/heads/"+target.LocalBranch, "--")
+	tip, err := c.runGitCommand("log", "-1", "--no-show-signature", "--no-notes", "--no-color", "--date=short",
+		"--format=%H%x00%T%x00%P%x00"+commitSummaryFormat, "refs/heads/"+target.LocalBranch, "--")
 	if err != nil {
 		return nil, err
 	}
-	head, tree, ok := strings.Cut(tip, " ")
+	head, rest, _ := strings.Cut(tip, "\x00")
+	tree, rest, _ := strings.Cut(rest, "\x00")
+	parents, summary, ok := strings.Cut(rest, "\x00")
 	if !ok {
 		return nil, fmt.Errorf("cannot determine the local branch tip")
 	}
@@ -167,7 +171,7 @@ func (c *ExecGitClient) PreparePush(command string) (*PushPlan, error) {
 	defer cancel()
 	ref := "refs/heads/" + target.Branch
 	out, err := c.runGitCommandContext(ctx, "", "ls-remote", "--exit-code", "--symref", target.URL, "HEAD", ref)
-	plan := &PushPlan{Target: target, Head: head, Tree: tree}
+	plan := &PushPlan{Target: target, Head: head, Tree: tree, Parents: parents}
 	var gitErr *GitError
 	if err != nil && (!errors.As(err, &gitErr) || gitErr.ExitCode != 2) {
 		return nil, fmt.Errorf("cannot inspect push destination: %w", err)
@@ -176,6 +180,13 @@ func (c *ExecGitClient) PreparePush(command string) (*PushPlan, error) {
 	if plan.RemoteHead == "" {
 		plan.LocalCommits, err = c.getCommitList(head, "--not", "--remotes="+target.Remote)
 		return plan, err
+	}
+	if plan.RemoteHead == head {
+		return plan, nil
+	}
+	if plan.RemoteHead == parents {
+		plan.LocalCommits = []string{summary}
+		return plan, nil
 	}
 	if _, err := c.runGitCommandContext(ctx, "", "fetch", "--no-tags", "--no-write-fetch-head", target.URL, plan.RemoteHead); err != nil {
 		return nil, fmt.Errorf("cannot fetch the destination commit for preview: %w", err)
@@ -198,6 +209,11 @@ func (p *PushPlan) readRemoteRefs(out, ref string) {
 			p.RemoteHead = fields[0]
 		}
 	}
+}
+
+func (c *ExecGitClient) CommitParents(head string) (string, error) {
+	out, err := c.runGitCommand("rev-parse", head+"^@")
+	return strings.Join(strings.Fields(out), " "), err
 }
 
 func (c *ExecGitClient) IsAncestor(ancestor, descendant string) (bool, error) {
