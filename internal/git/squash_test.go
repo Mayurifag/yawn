@@ -190,6 +190,7 @@ func TestExecGitClient_GetDiffUsesStagedRedactionRules(t *testing.T) {
 	// An unstaged edit must not remove the index's redaction rule.
 	writeTestFile(t, repo, ".gitattributes", "")
 	client := &ExecGitClient{RepoPath: repo}
+	t.Setenv("GIT_TRACE", "1")
 
 	diff, err := client.StagedDiff("")
 
@@ -237,7 +238,7 @@ func TestExecGitClient_RedactedFileBecomingDirectory(t *testing.T) {
 
 func TestExecGitClient_GetDiffRedactsLeadingWhitespacePaths(t *testing.T) {
 	repo := newTestRepo(t)
-	writeTestFile(t, repo, ".gitattributes", "*.txt filter=git-crypt\n!ignored yawn=skip\n")
+	writeTestFile(t, repo, ".gitattributes", "*.txt filter=git-crypt\n\\!ignored yawn=skip\n")
 	writeTestFile(t, repo, " private.txt", "synthetic private content\n")
 	runTestGit(t, repo, "add", ".")
 
@@ -246,6 +247,97 @@ func TestExecGitClient_GetDiffRedactsLeadingWhitespacePaths(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, diff.Text, " private.txt: git-crypt")
 	assert.NotContains(t, diff.Text, "synthetic private content")
+}
+
+func TestExecGitClient_ChecksWorkingAndConfiguredAttributes(t *testing.T) {
+	repo := newTestRepo(t)
+	writeTestFile(t, repo, ".gitattributes", "archived.txt yawn=skip\n")
+	runTestGit(t, repo, "add", ".")
+	runTestGit(t, repo, "commit", "-m", "archive rules")
+	runTestGit(t, repo, "rm", ".gitattributes")
+	runTestGit(t, repo, "commit", "-m", "remove rules")
+	writeTestFile(t, repo, "archived.txt", "synthetic private content\n")
+	writeTestFile(t, repo, "local.txt", "synthetic private content\n")
+	runTestGit(t, repo, "add", ".")
+	writeTestFile(t, repo, ".gitattributes", "local.txt yawn=skip\n")
+	runTestGit(t, repo, "config", "attr.tree", "HEAD~")
+	check := func() {
+		t.Helper()
+		diff, err := (&ExecGitClient{RepoPath: repo}).StagedDiff("")
+		require.NoError(t, err)
+		assert.Contains(t, diff.Text, "archived.txt: skipped")
+		assert.Contains(t, diff.Text, "local.txt: skipped")
+		assert.NotContains(t, diff.Text, "synthetic private content")
+	}
+	check()
+	t.Setenv("GIT_ATTR_SOURCE", "HEAD~")
+	check()
+}
+
+func TestExecGitClient_RejectsIgnoredRedactionRules(t *testing.T) {
+	for _, rule := range []string{"private.txt yawn=skip # local", "!private.txt yawn=skip"} {
+		t.Run(rule, func(t *testing.T) {
+			repo := newTestRepo(t)
+			writeTestFile(t, repo, "private.txt", "synthetic private content\n")
+			writeTestFile(t, repo, "!private.txt", "synthetic private content\n")
+			runTestGit(t, repo, "add", ".")
+			writeTestFile(t, repo, ".gitattributes", rule+"\n")
+			t.Setenv("GIT_TRACE", "1")
+
+			diff, err := (&ExecGitClient{RepoPath: repo}).StagedDiff("")
+
+			require.ErrorContains(t, err, "attributes")
+			assert.Empty(t, diff)
+		})
+	}
+}
+
+func TestExecGitClient_RejectsBinaryAttributes(t *testing.T) {
+	repo := newTestRepo(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(repo, "data", "nested"), 0o755))
+	writeTestFile(t, repo, "data/nested/private.txt", "synthetic private content\n")
+	runTestGit(t, repo, "add", ".")
+	client := &ExecGitClient{RepoPath: repo}
+	check := func(base string) {
+		t.Helper()
+		diff, err := client.StagedDiff(base)
+		require.ErrorContains(t, err, "attributes")
+		assert.Empty(t, diff)
+	}
+
+	writeTestFile(t, repo, "data/.gitattributes", "\x00private.txt yawn=skip\n")
+	check("")
+	runTestGit(t, repo, "add", "data/.gitattributes")
+	writeTestFile(t, repo, "data/.gitattributes", "")
+	check("")
+	runTestGit(t, repo, "commit", "-m", "add files")
+	base := runTestGit(t, repo, "rev-parse", "HEAD")
+	runTestGit(t, repo, "rm", "-rf", "data")
+	check("")
+	runTestGit(t, repo, "commit", "-m", "remove files")
+	check(base)
+	require.NoError(t, os.MkdirAll(filepath.Join(repo, "data", "nested"), 0o755))
+	writeTestFile(t, repo, "data/nested/private.txt", "synthetic private content\n")
+	runTestGit(t, repo, "add", ".")
+	runTestGit(t, repo, "config", "attr.tree", base)
+	check("")
+}
+
+func TestExecGitClient_RejectsMissingAttributesBlob(t *testing.T) {
+	repo := newTestRepo(t)
+	writeTestFile(t, repo, ".gitattributes", "private.txt yawn=skip\n")
+	runTestGit(t, repo, "add", ".")
+	runTestGit(t, repo, "commit", "-m", "add rules")
+	oid := runTestGit(t, repo, "rev-parse", "HEAD:.gitattributes")
+	writeTestFile(t, repo, "private.txt", "synthetic private content\n")
+	runTestGit(t, repo, "add", ".")
+	require.NoError(t, os.Remove(filepath.Join(repo, ".gitattributes")))
+	require.NoError(t, os.Remove(filepath.Join(repo, ".git", "objects", oid[:2], oid[2:])))
+
+	diff, err := (&ExecGitClient{RepoPath: repo}).StagedDiff("")
+
+	require.ErrorContains(t, err, "attributes")
+	assert.Empty(t, diff)
 }
 
 func TestExecGitClient_GetDiffDoesNotRunTextconv(t *testing.T) {
@@ -458,6 +550,7 @@ func TestExecGitClient_StashPreservesIndex(t *testing.T) {
 
 func newTestRepo(t *testing.T) string {
 	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	repo := t.TempDir()
 	runTestGit(t, repo, "init", "-b", "master")
 	runTestGit(t, repo, "config", "user.email", "test@example.com")

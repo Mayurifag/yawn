@@ -103,7 +103,7 @@ func (c *ExecGitClient) runGitCommandInput(input string, args ...string) (string
 	return c.runGitCommandContext(context.Background(), input, args...)
 }
 
-func (c *ExecGitClient) runGitCommandContext(ctx context.Context, input string, args ...string) (string, error) {
+func (c *ExecGitClient) gitCommand(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	if ctx.Done() != nil {
 		cmd.WaitDelay = pipeWaitDelay
@@ -113,6 +113,11 @@ func (c *ExecGitClient) runGitCommandContext(ctx context.Context, input string, 
 	if c.indexFile != "" {
 		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+c.indexFile)
 	}
+	return cmd
+}
+
+func (c *ExecGitClient) runGitCommandContext(ctx context.Context, input string, args ...string) (string, error) {
+	cmd := c.gitCommand(ctx, args...)
 	if input != "" {
 		cmd.Stdin = strings.NewReader(input)
 	}

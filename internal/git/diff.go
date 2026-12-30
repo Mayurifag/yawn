@@ -2,10 +2,10 @@ package git
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
-	"os/exec"
 	"path"
 	"strconv"
 	"strings"
@@ -58,27 +58,20 @@ func (c *ExecGitClient) diffCategories(entries []numstatEntry, base string) (map
 	if err := c.skipConfigFiles(categories, paths); err != nil {
 		return nil, err
 	}
-	sources := [][]string{nil, {"--cached"}}
-	if base != "" {
-		sources = append(sources, []string{"--source=" + base})
-	}
 	head, err := c.runGitCommand("rev-parse", "--verify", "--quiet", "HEAD")
 	var gitErr *GitError
 	if err != nil && (!errors.As(err, &gitErr) || gitErr.ExitCode != 1) {
 		return nil, err
 	}
-	if head != "" && head != base {
-		sources = append(sources, []string{"--source=" + head})
+	revisions := []string{}
+	if base != "" {
+		revisions = append(revisions, base)
 	}
-	input := strings.Join(paths, "\x00") + "\x00"
-	for _, source := range sources {
-		args := append([]string{"check-attr", "-z", "--stdin"}, source...)
-		args = append(args, "filter", "diff", "yawn")
-		out, err := c.runGitCommandInput(input, args...)
-		if err != nil {
-			return nil, fmt.Errorf("cannot check redaction attributes (Git 2.43+ required): %w", err)
-		}
-		applyRedactionAttributes(categories, out)
+	if head != "" && head != base {
+		revisions = append(revisions, head)
+	}
+	if err := c.redactByAttributes(categories, paths, revisions); err != nil {
+		return nil, err
 	}
 	return categories, nil
 }
@@ -138,8 +131,7 @@ func summarizeDiff(out string, truncated bool, normal []numstatEntry, redacted [
 }
 
 func (c *ExecGitClient) readLimitedDiff(args []string) (string, bool, error) {
-	cmd := exec.Command("git", args...)
-	cmd.Dir = c.RepoPath
+	cmd := c.gitCommand(context.Background(), args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
