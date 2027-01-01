@@ -83,6 +83,22 @@ func TestFallbackReportsInitializationFailure(t *testing.T) {
 	assert.ErrorIs(t, err, fallbackErr)
 }
 
+func TestFallbackReportsBothStreamFailures(t *testing.T) {
+	primaryErr := errors.New("primary stream interrupted")
+	fallbackErr := errors.New("fallback stream interrupted")
+	client := fallbackClient{
+		primary: testClient{stream: testStream{err: primaryErr}},
+		fallback: func() (Client, error) {
+			return testClient{stream: testStream{err: fallbackErr}}, nil
+		},
+	}
+	stream, err := client.GenerateCommitMessageStream(t.Context(), "", "")
+	require.NoError(t, err)
+	_, err = stream.Collect(nil)
+	require.ErrorContains(t, err, primaryErr.Error())
+	require.ErrorIs(t, err, fallbackErr)
+}
+
 func TestFallbackOnStreamFailure(t *testing.T) {
 	primaryErr := errors.New("invalid OpenCode output")
 	var notified error

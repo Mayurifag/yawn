@@ -1,22 +1,20 @@
 package git
 
 import (
-	"context"
-	"crypto/rand"
 	"fmt"
 	"strconv"
 	"strings"
 )
 
-func (c *ExecGitClient) FindBranchBase(branch, ref string) (string, error) {
+func (c *ExecGitClient) FindBranchBase(branch, head, ref string) (string, error) {
 	if ref == "" {
 		parent, creation, err := c.branchBaseRef(branch)
 		if err != nil {
 			return "", err
 		}
-		base, err := c.runGitCommand("merge-base", "--fork-point", parent, "HEAD")
+		base, err := c.runGitCommand("merge-base", "--fork-point", parent, head)
 		if err != nil {
-			base, err = c.runGitCommand("merge-base", parent, "HEAD")
+			base, err = c.runGitCommand("merge-base", parent, head)
 			if err != nil {
 				return "", err
 			}
@@ -24,7 +22,7 @@ func (c *ExecGitClient) FindBranchBase(branch, ref string) (string, error) {
 		if base == creation {
 			return base, nil
 		}
-		retained, err := c.IsAncestor(creation, "HEAD")
+		retained, err := c.IsAncestor(creation, head)
 		if err != nil || !retained {
 			return base, err
 		}
@@ -41,7 +39,7 @@ func (c *ExecGitClient) FindBranchBase(branch, ref string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("invalid squash base %q: %w", ref, err)
 	}
-	return c.runGitCommand("merge-base", commit, "HEAD")
+	return c.runGitCommand("merge-base", commit, head)
 }
 
 func (c *ExecGitClient) FindBranchBaseRef(branch string) (string, error) {
@@ -94,8 +92,8 @@ func (c *ExecGitClient) branchCreationParent(branch string) (string, string) {
 	return "", ""
 }
 
-func (c *ExecGitClient) GetCommitCountRange(base string) (int, error) {
-	output, err := c.runGitCommand("rev-list", "--count", base+"..HEAD")
+func (c *ExecGitClient) GetCommitCountRange(base, head string) (int, error) {
+	output, err := c.runGitCommand("rev-list", "--count", base+".."+head)
 	if err != nil {
 		return 0, fmt.Errorf("failed to count commits: %w", err)
 	}
@@ -104,90 +102,4 @@ func (c *ExecGitClient) GetCommitCountRange(base string) (int, error) {
 		return 0, fmt.Errorf("invalid commit count %q: %w", output, err)
 	}
 	return count, nil
-}
-
-func (c *ExecGitClient) SquashCommits(ctx context.Context, snapshot StagedSnapshot, base, message string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if _, err := c.runGitCommand("reset", "--soft", base); err != nil {
-		return fmt.Errorf("failed to reset: %w", err)
-	}
-	err := ctx.Err()
-	if err == nil {
-		err = c.Commit(message)
-	}
-	if err != nil {
-		if _, restoreErr := c.runGitCommand("update-ref", "--no-deref", snapshot.Branch, snapshot.Head, base); restoreErr != nil {
-			return fmt.Errorf("squash commit failed: %w; restoring %s to %s failed: %w", err, snapshot.Branch, snapshot.Head, restoreErr)
-		}
-		return err
-	}
-	return ctx.Err()
-}
-
-func (c *ExecGitClient) Stash() (string, error) {
-	before, err := c.runGitCommand("stash", "list", "-1", "--format=%H")
-	if err != nil {
-		return "", err
-	}
-	message := "yawn squash " + rand.Text()
-	if _, err := c.runGitCommand("stash", "push", "--include-untracked", "-m", message); err != nil {
-		return "", fmt.Errorf("failed to stash: %w", err)
-	}
-	entry, err := c.runGitCommand("stash", "list", "-1", "--format=%H%x00%gs")
-	if err != nil {
-		return "", err
-	}
-	after, subject, _ := strings.Cut(entry, "\x00")
-	if after == before {
-		return "", nil
-	}
-	if !strings.HasSuffix(subject, message) {
-		return "", fmt.Errorf("stash changed while saving work; inspect git stash list for %q", message)
-	}
-	return after, nil
-}
-
-func (c *ExecGitClient) RestoreStash(stash, branch string) error {
-	if stash == "" {
-		return nil
-	}
-	var current StagedSnapshot
-	if err := current.readCheckout(c); err != nil {
-		return fmt.Errorf("cannot check branch before restoring stash %s: %w", stash, err)
-	}
-	if current.Branch != branch || current.SplitBlocker != "" {
-		return fmt.Errorf("checkout changed; left stash %s intact", stash)
-	}
-	trees, err := c.runGitCommand("rev-parse", "HEAD^{tree}", stash+"^1^{tree}")
-	if err != nil {
-		return fmt.Errorf("cannot verify base for stash %s: %w", stash, err)
-	}
-	head, base, ok := strings.Cut(trees, "\n")
-	if !ok || head != base {
-		return fmt.Errorf("committed files changed; left stash %s intact", stash)
-	}
-	status, err := c.GetStatusShort()
-	if err != nil {
-		return fmt.Errorf("cannot check changes before restoring stash %s: %w", stash, err)
-	}
-	if status != "" {
-		return fmt.Errorf("new changes in the working tree or index; left stash %s intact", stash)
-	}
-	if _, err := c.runGitCommand("stash", "apply", "--index", stash); err != nil {
-		return fmt.Errorf("failed to restore stash %s: %w", stash, err)
-	}
-	output, err := c.runGitCommand("stash", "list", "--format=%gd %H")
-	if err != nil {
-		return err
-	}
-	for _, line := range strings.Split(output, "\n") {
-		ref, hash, _ := strings.Cut(line, " ")
-		if hash == stash {
-			_, err := c.runGitCommand("stash", "drop", ref)
-			return err
-		}
-	}
-	return nil
 }

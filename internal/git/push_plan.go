@@ -241,9 +241,7 @@ func (c *ExecGitClient) Push(plan *PushPlan, force bool) (string, error) {
 	args = append(args, "--", plan.Target.Remote, plan.Head+":"+ref)
 	ctx, cancel := context.WithTimeout(context.Background(), NetworkPushTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.WaitDelay = pipeWaitDelay
-	cmd.Dir = c.RepoPath
+	cmd := c.gitCommand(ctx, args...)
 	cmd.Stdin = os.Stdin
 	output, err := cmd.CombinedOutput()
 	if ctx.Err() == context.DeadlineExceeded {

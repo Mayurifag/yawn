@@ -40,6 +40,26 @@ func TestRunSquashPreservesTree(t *testing.T) {
 	assert.Empty(t, squashTestGit(t, a, "status", "--porcelain"))
 }
 
+func TestSquashChecksLocalRedactionRulesWhenKeepingChanges(t *testing.T) {
+	a, original := newSquashTestApp(t)
+	a.Config.MainProvider = "unavailable"
+	path := filepath.Join(a.GitClient.(*git.ExecGitClient).RepoPath, ".gitattributes")
+	rule := "one.txt yawn=skip # invalid\n"
+	require.NoError(t, os.WriteFile(path, []byte(rule), 0600))
+	snapshot, err := a.GitClient.SnapshotStaged()
+	require.NoError(t, err)
+	base := squashTestGit(t, a, "rev-parse", "master")
+
+	_, err = a.prepareSquash(t.Context(), snapshot, base, 2, dirtyKeep)
+
+	require.ErrorContains(t, err, "attributes")
+	require.Equal(t, original, squashTestGit(t, a, "rev-parse", "HEAD"))
+	require.Empty(t, squashTestGit(t, a, "stash", "list"))
+	content, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, rule, string(content))
+}
+
 func TestSquashRefusesRecreatedParentBelowBranchPoint(t *testing.T) {
 	a, original := newSquashTestApp(t)
 	fakeSquashOpenCode(t)

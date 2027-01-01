@@ -16,6 +16,23 @@ type fallbackStream struct {
 	fallback func(error) (Stream, error)
 }
 
+type backupStream struct {
+	stream     Stream
+	primaryErr error
+}
+
+func (s backupStream) Collect(onChunk func(string)) (string, error) {
+	message, err := s.stream.Collect(onChunk)
+	if err != nil {
+		return "", fallbackError(s.primaryErr, err)
+	}
+	return message, nil
+}
+
+func fallbackError(primary, fallback error) error {
+	return fmt.Errorf("primary provider failed: %v; fallback provider failed: %w", primary, fallback)
+}
+
 func (c *fallbackClient) GenerateCommitMessageStream(ctx context.Context, systemPrompt, userContent string) (Stream, error) {
 	primaryStream, err := c.primary.GenerateCommitMessageStream(ctx, systemPrompt, userContent)
 	if err != nil {
@@ -41,10 +58,10 @@ func (c *fallbackClient) startFallback(ctx context.Context, systemPrompt, userCo
 		var stream Stream
 		stream, err = fallback.GenerateCommitMessageStream(ctx, systemPrompt, userContent)
 		if err == nil {
-			return stream, nil
+			return backupStream{stream: stream, primaryErr: primaryErr}, nil
 		}
 	}
-	return nil, fmt.Errorf("primary provider failed: %v; fallback provider failed: %w", primaryErr, err)
+	return nil, fallbackError(primaryErr, err)
 }
 
 func (s *fallbackStream) Collect(onChunk func(string)) (string, error) {

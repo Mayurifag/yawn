@@ -180,7 +180,7 @@ func askDirtyAction(options string) string {
 }
 
 func AskSquashDirtyAction() string {
-	return askDirtyAction("[s] stash+restore  [a] add to squash")
+	return askDirtyAction("[s] keep local changes separate  [a] add to squash")
 }
 
 func AskAmendDirtyAction() string {

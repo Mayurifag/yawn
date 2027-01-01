@@ -110,3 +110,14 @@ text files and the prompt can contain sensitive data.
 Squash uses the recorded branch-creation parent by default. If that evidence is missing or the parent no longer exists,
 specify `--base`. It does not infer a parent from arbitrary ancestor branches. Squashing the default branch or a
 detached HEAD is refused.
+
+When the working tree is dirty, `s` keeps staged, unstaged and untracked changes separate from the squash. Yawn
+leaves the stash list alone. Choosing `a` stages all changes in the current checkout, including for a one-commit
+amend. If generation or the commit fails, those changes remain staged.
+
+Yawn checks out the reviewed files in a temporary detached worktree. This requires space for a second checkout
+and runs the repository's checkout filters. Git runs commit hooks there, including post-commit hooks, before
+Yawn updates the original branch. Hooks must tolerate a detached HEAD and
+cannot rely on untracked files from the original checkout. If a hook changes the committed tree, or another writer
+changes the checked-out branch, tip or staged tree before the final check, Yawn stops. On success, Yawn records
+the previous tip in the branch reflog, creating the log if necessary. Yawn leaves `ORIG_HEAD` unchanged.

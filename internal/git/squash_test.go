@@ -60,7 +60,7 @@ func TestExecGitClient_FindBranchBaseUsesOriginMasterMergeBase(t *testing.T) {
 
 	client := &ExecGitClient{RepoPath: repo}
 
-	got, err := client.FindBranchBase("opencode", "")
+	got, err := client.FindBranchBase("opencode", "HEAD", "")
 
 	require.NoError(t, err)
 	assert.Equal(t, base, got)
@@ -111,7 +111,7 @@ func TestExecGitClient_FindBranchBasePreservesAdvancedParent(t *testing.T) {
 			runTestGit(t, repo, "checkout", "feature")
 			client := &ExecGitClient{RepoPath: repo}
 
-			got, err := client.FindBranchBase("feature", "")
+			got, err := client.FindBranchBase("feature", "HEAD", "")
 			require.NoError(t, err)
 			assert.Equal(t, base, got)
 			ref, err := client.FindBranchBaseRef("feature")
@@ -140,6 +140,84 @@ func TestExecGitClient_GetDiffCachedRangeIncludesStagedChanges(t *testing.T) {
 	assert.Contains(t, diff.Text, "dirty.txt")
 }
 
+func TestCommittedDiffUsesLocalRulesButExcludesLocalChanges(t *testing.T) {
+	repo := newTestRepo(t)
+	base := runTestGit(t, repo, "rev-parse", "HEAD")
+	writeTestFile(t, repo, "public.txt", "committed text\n")
+	writeTestFile(t, repo, "one.txt", "private one\n")
+	writeTestFile(t, repo, "two.txt", "private two\n")
+	runTestGit(t, repo, "add", ".")
+	runTestGit(t, repo, "commit", "-m", "branch changes")
+	head := runTestGit(t, repo, "rev-parse", "HEAD")
+	writeTestFile(t, repo, ".gitattributes", "one.txt yawn=skip\n")
+	writeTestFile(t, repo, "public.txt", "local edit\n")
+	runTestGit(t, repo, "add", ".")
+	writeTestFile(t, repo, ".gitattributes", "two.txt yawn=skip\n")
+
+	diff, err := (&ExecGitClient{RepoPath: repo}).CommittedDiff(base, head)
+
+	require.NoError(t, err)
+	require.Contains(t, diff.Text, "+committed text")
+	require.Contains(t, diff.Text, "one.txt: skipped")
+	require.Contains(t, diff.Text, "two.txt: skipped")
+	require.NotContains(t, diff.Text, "private")
+	require.NotContains(t, diff.Text, "local edit")
+	require.NotContains(t, diff.Text, ".gitattributes")
+}
+
+func TestSquashDiffIgnoresReplacedTip(t *testing.T) {
+	repo, base, client := newSquashRepo(t)
+	head := runTestGit(t, repo, "rev-parse", "HEAD")
+	tree := runTestGit(t, repo, "rev-parse", "HEAD^{tree}")
+	runTestGit(t, repo, "replace", "HEAD", "HEAD^")
+	require.Equal(t, "first", runTestGit(t, repo, "show", "HEAD:README.md"))
+
+	snapshot, err := client.SnapshotStaged()
+	require.NoError(t, err)
+	require.Empty(t, snapshot.Paths)
+	require.Equal(t, tree, snapshot.Tree)
+	staged, err := client.HasStagedChanges()
+	require.NoError(t, err)
+	require.False(t, staged)
+	diff, err := client.CommittedDiff(base, head)
+	require.NoError(t, err)
+	require.Contains(t, diff.Text, "+second")
+	require.NotContains(t, diff.Text, "+first")
+
+	result, err := client.SquashCommits(t.Context(), snapshot, base, "squashed", SquashCommitted)
+	require.NoError(t, err)
+	require.Equal(t, tree, result.Tree)
+	require.Equal(t, "second", runTestGit(t, repo, "show", "HEAD:README.md"))
+	require.Equal(t, base, runTestGit(t, repo, "rev-parse", "HEAD^"))
+}
+
+func TestDiffUsesOriginalBlobsAndHistoricalRedaction(t *testing.T) {
+	repo := newTestRepo(t)
+	client := &ExecGitClient{RepoPath: repo}
+	writeTestFile(t, repo, ".gitattributes", "private.txt yawn=skip\n")
+	writeTestFile(t, repo, "private.txt", "private original\n")
+	runTestGit(t, repo, "add", ".")
+	runTestGit(t, repo, "commit", "-m", "protected base")
+	base := runTestGit(t, repo, "rev-parse", "HEAD")
+	runTestGit(t, repo, "rm", ".gitattributes")
+	writeTestFile(t, repo, "private.txt", "private change\n")
+	writeTestFile(t, repo, "public.txt", "actual content\n")
+	runTestGit(t, repo, "add", ".")
+	runTestGit(t, repo, "replace", "HEAD:.gitattributes", "HEAD:README.md")
+	runTestGit(t, repo, "replace", ":public.txt", "HEAD:README.md")
+
+	staged, err := client.StagedDiff("")
+	require.NoError(t, err)
+	require.Contains(t, staged.Text, "private.txt: skipped")
+	require.NotContains(t, staged.Text, "private original")
+	require.NotContains(t, staged.Text, "private change")
+	require.Contains(t, staged.Text, "+actual content")
+	runTestGit(t, repo, "commit", "-m", "remove rule and edit files")
+	committed, err := client.CommittedDiff(base, runTestGit(t, repo, "rev-parse", "HEAD"))
+	require.NoError(t, err)
+	require.Equal(t, staged, committed)
+}
+
 func TestExecGitClient_AmendCommitUsesMessage(t *testing.T) {
 	repo := newTestRepo(t)
 	writeTestFile(t, repo, "feature.txt", "feature\n")
@@ -148,9 +226,16 @@ func TestExecGitClient_AmendCommitUsesMessage(t *testing.T) {
 
 	client := &ExecGitClient{RepoPath: repo}
 
-	err := client.AmendCommit("feat: generated title\n\nGenerated body")
+	snapshot, err := client.SnapshotStaged()
+	require.NoError(t, err)
+	parent := runTestGit(t, repo, "rev-parse", "HEAD^")
+	runTestGit(t, repo, "config", "user.name", "Amending User")
+	result, err := client.SquashCommits(t.Context(), snapshot, parent, "feat: generated title\n\nGenerated body", AmendStaged)
 
 	require.NoError(t, err)
+	require.Equal(t, result.Head, runTestGit(t, repo, "rev-parse", "HEAD"))
+	require.Equal(t, parent, runTestGit(t, repo, "rev-parse", "HEAD^"))
+	require.Equal(t, "Test User", runTestGit(t, repo, "log", "-1", "--format=%an"))
 	assert.Equal(t, "feat: generated title\n\nGenerated body", runTestGit(t, repo, "log", "-1", "--format=%B"))
 }
 
@@ -460,7 +545,7 @@ func TestExecGitClient_FindBranchBaseIgnoresNonAncestorBranches(t *testing.T) {
 			runTestGit(t, repo, "checkout", "feature")
 			client := &ExecGitClient{RepoPath: repo}
 
-			got, err := client.FindBranchBase("feature", "")
+			got, err := client.FindBranchBase("feature", "HEAD", "")
 			require.NoError(t, err)
 			assert.Equal(t, base, got)
 			ref, err := client.FindBranchBaseRef("feature")
@@ -477,50 +562,118 @@ func TestExecGitClient_ExplicitBaseWithoutCreationReflog(t *testing.T) {
 	runTestGit(t, repo, "commit", "--allow-empty", "-m", "feature")
 	runTestGit(t, repo, "reflog", "expire", "--expire=now", "--all")
 	client := &ExecGitClient{RepoPath: repo}
-	_, err := client.FindBranchBase("feature", "")
+	_, err := client.FindBranchBase("feature", "HEAD", "")
 	require.ErrorContains(t, err, "--base")
-	got, err := client.FindBranchBase("feature", "master")
+	got, err := client.FindBranchBase("feature", "HEAD", "master")
 	require.NoError(t, err)
 	assert.Equal(t, base, got)
 }
 
-func TestExecGitClient_StashRestoresOnlyItsOwnWork(t *testing.T) {
+func newSquashRepo(t *testing.T) (string, string, *ExecGitClient) {
+	t.Helper()
 	repo := newTestRepo(t)
+	base := runTestGit(t, repo, "rev-parse", "HEAD")
+	runTestGit(t, repo, "switch", "-c", "feature")
+	for _, line := range []string{"first", "second"} {
+		writeTestFile(t, repo, "README.md", line+"\n")
+		runTestGit(t, repo, "commit", "-am", line)
+	}
+	return repo, base, &ExecGitClient{RepoPath: repo}
+}
+
+func TestSquashKeepsUntrackedFilesAndOtherWorktreeStashes(t *testing.T) {
+	repo, base, client := newSquashRepo(t)
 	writeTestFile(t, repo, "README.md", "unrelated old work\n")
 	runTestGit(t, repo, "stash", "push", "-m", "old work")
 	oldStash := runTestGit(t, repo, "rev-parse", "refs/stash")
 	writeTestFile(t, repo, "untracked.txt", "new work\n")
-	client := &ExecGitClient{RepoPath: repo}
-
-	stash, err := client.Stash()
+	side := filepath.Join(t.TempDir(), "other")
+	runTestGit(t, repo, "worktree", "add", "--detach", side, "HEAD")
+	writeTestFile(t, side, "README.md", "other writer\n")
+	t.Setenv("YAWN_TEST_SIDE", filepath.ToSlash(side))
+	t.Setenv("YAWN_TEST_REPO", filepath.ToSlash(repo))
+	setSquashHook(t, repo, `test -f "$YAWN_TEST_REPO/untracked.txt" || exit 1
+test ! -e untracked.txt || exit 1
+git -C "$YAWN_TEST_SIDE" stash push -m concurrent`)
+	before := runTestGit(t, repo, "worktree", "list", "--porcelain")
+	snapshot, err := client.SnapshotStaged()
 	require.NoError(t, err)
-	require.NotEmpty(t, stash)
-	require.NotEqual(t, oldStash, stash)
-	assert.NoFileExists(t, filepath.Join(repo, "untracked.txt"))
-	require.NoError(t, client.RestoreStash(stash, "refs/heads/master"))
-	assert.FileExists(t, filepath.Join(repo, "untracked.txt"))
-	assert.Equal(t, oldStash, runTestGit(t, repo, "rev-parse", "refs/stash"))
-	assert.Equal(t, oldStash, runTestGit(t, repo, "stash", "list", "--format=%H"))
+	result, err := client.SquashCommits(t.Context(), snapshot, base, "squashed", SquashCommitted)
+	require.NoError(t, err)
+	require.Equal(t, strings.Replace(before, snapshot.Head, result.Head, 1), runTestGit(t, repo, "worktree", "list", "--porcelain"))
+	require.Equal(t, snapshot.Head, runTestGit(t, repo, "rev-parse", "feature@{1}"))
+	require.Equal(t, base, runTestGit(t, repo, "rev-parse", "HEAD^"))
+	require.Equal(t, "new work", stringMustRead(t, filepath.Join(repo, "untracked.txt")))
+	require.Equal(t, "other writer", runTestGit(t, repo, "show", "refs/stash:README.md"))
+	require.Equal(t, oldStash, runTestGit(t, repo, "rev-parse", "stash@{1}"))
+	require.Len(t, strings.Split(runTestGit(t, repo, "stash", "list"), "\n"), 2)
 	assert.Empty(t, runTestGit(t, repo, "diff"))
 }
 
-func TestExecGitClient_StashWithoutChangesPreservesExistingStash(t *testing.T) {
-	repo := newTestRepo(t)
+func setSquashHook(t *testing.T, repo, script string) {
+	t.Helper()
+	hooks := t.TempDir()
+	runTestGit(t, repo, "config", "core.hooksPath", filepath.ToSlash(hooks))
+	hook := "#!/bin/sh\nset -e\nunset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE GIT_COMMON_DIR GIT_PREFIX\n" + script + "\n"
+	require.NoError(t, os.WriteFile(filepath.Join(hooks, "pre-commit"), []byte(hook), 0o700))
+}
+
+func TestCleanSquashPreservesExistingStash(t *testing.T) {
+	repo, base, client := newSquashRepo(t)
 	writeTestFile(t, repo, "README.md", "old work\n")
 	runTestGit(t, repo, "stash", "push", "-m", "old work")
 	oldStash := runTestGit(t, repo, "rev-parse", "refs/stash")
-	client := &ExecGitClient{RepoPath: repo}
-
-	stash, err := client.Stash()
+	snapshot, err := client.SnapshotStaged()
 	require.NoError(t, err)
-	assert.Empty(t, stash)
-	require.NoError(t, client.RestoreStash(stash, "refs/heads/master"))
+	_, err = client.SquashCommits(t.Context(), snapshot, base, "squashed", SquashStaged)
+	require.NoError(t, err)
 	assert.Equal(t, oldStash, runTestGit(t, repo, "rev-parse", "refs/stash"))
 	assert.Empty(t, runTestGit(t, repo, "status", "--porcelain"))
 }
 
-func TestExecGitClient_StashPreservesIndex(t *testing.T) {
-	repo := newTestRepo(t)
+func TestSquashHonorsBranchSigningPolicy(t *testing.T) {
+	repo, base, client := newSquashRepo(t)
+	dir := t.TempDir()
+	signer := filepath.Join(dir, "test-signer")
+	log := filepath.Join(dir, "called")
+	t.Setenv("YAWN_TEST_SIGN_LOG", filepath.ToSlash(log))
+	require.NoError(t, os.WriteFile(signer, []byte("#!/bin/sh\necho called > \"$YAWN_TEST_SIGN_LOG\"\nexit 1\n"), 0o700))
+	runTestGit(t, repo, "config", "gpg.program", filepath.ToSlash(signer))
+	policy := filepath.Join(dir, "policy")
+	runTestGit(t, repo, "config", "--file", policy, "commit.gpgSign", "true")
+	runTestGit(t, repo, "config", "includeIf.onbranch:feature.path", filepath.ToSlash(policy))
+	snapshot, err := client.SnapshotStaged()
+	require.NoError(t, err)
+
+	_, err = client.SquashCommits(t.Context(), snapshot, base, "squashed", SquashStaged)
+
+	require.ErrorContains(t, err, "failed to commit")
+	require.FileExists(t, log)
+	require.Equal(t, snapshot.Head, runTestGit(t, repo, "rev-parse", "HEAD"))
+	require.Equal(t, snapshot.Tree, runTestGit(t, repo, "write-tree"))
+	require.NotContains(t, runTestGit(t, repo, "worktree", "list"), "yawn-squash-")
+}
+
+func TestSquashRejectsHookChangingTheTree(t *testing.T) {
+	repo, base, client := newSquashRepo(t)
+	snapshot, err := client.SnapshotStaged()
+	require.NoError(t, err)
+	hooks := t.TempDir()
+	runTestGit(t, repo, "config", "core.hooksPath", filepath.ToSlash(hooks))
+	hook := "#!/bin/sh\necho changed > README.md\ngit add README.md\n"
+	require.NoError(t, os.WriteFile(filepath.Join(hooks, "pre-commit"), []byte(hook), 0o700))
+
+	_, err = client.SquashCommits(t.Context(), snapshot, base, "squashed", SquashStaged)
+
+	require.ErrorContains(t, err, "differs from the reviewed tree")
+	require.Equal(t, snapshot.Head, runTestGit(t, repo, "rev-parse", "HEAD"))
+	require.Equal(t, snapshot.Tree, runTestGit(t, repo, "write-tree"))
+	require.Equal(t, "second", stringMustRead(t, filepath.Join(repo, "README.md")))
+	require.NotContains(t, runTestGit(t, repo, "worktree", "list"), "yawn-squash-")
+}
+
+func TestSquashRejectsConcurrentStagingAndPreservesIndex(t *testing.T) {
+	repo, base, client := newSquashRepo(t)
 	t.Setenv("GIT_AUTHOR_DATE", "2026-01-01T10:00:00Z")
 	t.Setenv("GIT_COMMITTER_DATE", "2026-01-01T10:00:00Z")
 	writeTestFile(t, repo, "README.md", "staged work\n")
@@ -529,23 +682,105 @@ func TestExecGitClient_StashPreservesIndex(t *testing.T) {
 	runTestGit(t, repo, "stash", "push", "--include-untracked")
 	old := runTestGit(t, repo, "rev-parse", "refs/stash")
 	runTestGit(t, repo, "stash", "apply", "--index")
-	client := &ExecGitClient{RepoPath: repo}
 	staged := runTestGit(t, repo, "diff", "--cached")
 	unstaged := runTestGit(t, repo, "diff")
-
-	stash, err := client.Stash()
+	snapshot, err := client.SnapshotStaged()
 	require.NoError(t, err)
-	require.NotEmpty(t, stash)
-	writeTestFile(t, repo, "late.txt", "added while waiting\n")
-	runTestGit(t, repo, "add", "late.txt")
-	require.ErrorContains(t, client.RestoreStash(stash, "refs/heads/master"), stash)
-	require.Equal(t, "late.txt", runTestGit(t, repo, "diff", "--cached", "--name-only"))
-	require.Equal(t, stash, runTestGit(t, repo, "rev-parse", "refs/stash"))
+	t.Setenv("YAWN_TEST_REPO", filepath.ToSlash(repo))
+	setSquashHook(t, repo, `cd "$YAWN_TEST_REPO"
+echo "added while waiting" > late.txt
+git add late.txt`)
+	_, err = client.SquashCommits(t.Context(), snapshot, base, "squashed", SquashCommitted)
+	require.ErrorContains(t, err, "staged changes changed")
+	require.Equal(t, snapshot.Head, runTestGit(t, repo, "rev-parse", "HEAD"))
+	require.Equal(t, "added while waiting", runTestGit(t, repo, "show", ":late.txt"))
+	require.Equal(t, old, runTestGit(t, repo, "rev-parse", "refs/stash"))
+	require.Equal(t, staged, runTestGit(t, repo, "diff", "--cached", "--", "README.md"))
+	require.Equal(t, unstaged, runTestGit(t, repo, "diff"))
 	runTestGit(t, repo, "rm", "-f", "late.txt")
-	require.NoError(t, client.RestoreStash(stash, "refs/heads/master"))
+	runTestGit(t, repo, "config", "--unset", "core.hooksPath")
+	_, err = client.SquashCommits(t.Context(), snapshot, base, "squashed", SquashCommitted)
+	require.NoError(t, err)
 	assert.Equal(t, staged, runTestGit(t, repo, "diff", "--cached"))
 	assert.Equal(t, unstaged, runTestGit(t, repo, "diff"))
 	assert.Equal(t, old, runTestGit(t, repo, "stash", "list", "--format=%H"))
+}
+
+func TestStageSquashPreservesAnotherWritersStagedVersion(t *testing.T) {
+	repo, base, client := newSquashRepo(t)
+	writeTestFile(t, repo, "README.md", "staged\n")
+	runTestGit(t, repo, "add", "README.md")
+	writeTestFile(t, repo, "README.md", "working copy\n")
+	writeTestFile(t, repo, "new.txt", "untracked\n")
+	snapshot, err := client.SnapshotStaged()
+	require.NoError(t, err)
+	t.Setenv("YAWN_TEST_REPO", filepath.ToSlash(repo))
+	writeTestFile(t, repo, ".git/info/attributes", "new.txt filter=writer\n")
+	runTestGit(t, repo, "config", "filter.writer.required", "true")
+	runTestGit(t, repo, "config", "filter.writer.clean", `unset GIT_INDEX_FILE
+cd "$YAWN_TEST_REPO" || exit 1
+blob=$(echo competing | git hash-object -w --stdin) || exit 1
+git update-index --cacheinfo "100644,$blob,README.md" || exit 1
+cat`)
+
+	_, err = client.StageSquash(snapshot)
+
+	require.ErrorContains(t, err, "staged changes changed")
+	require.Equal(t, "competing", runTestGit(t, repo, "show", ":README.md"))
+	require.Equal(t, "working copy", stringMustRead(t, filepath.Join(repo, "README.md")))
+	require.Equal(t, "untracked", stringMustRead(t, filepath.Join(repo, "new.txt")))
+	require.Equal(t, "README.md", runTestGit(t, repo, "diff", "--cached", "--name-only"))
+	require.Equal(t, snapshot.Head, runTestGit(t, repo, "rev-parse", "HEAD"))
+
+	runTestGit(t, repo, "config", "filter.writer.clean", "cat")
+	snapshot, err = client.SnapshotStaged()
+	require.NoError(t, err)
+	next, err := client.StageSquash(snapshot)
+	require.NoError(t, err)
+	require.Equal(t, "working copy", runTestGit(t, repo, "show", ":README.md"))
+	require.Equal(t, "untracked", runTestGit(t, repo, "show", ":new.txt"))
+	runTestGit(t, repo, "config", "filter.writer.smudge", "false")
+	_, err = client.SquashCommits(t.Context(), next, base, "squashed", SquashStaged)
+	require.ErrorContains(t, err, "preparing reviewed squash tree")
+	require.Equal(t, snapshot.Head, runTestGit(t, repo, "rev-parse", "HEAD"))
+	require.Equal(t, next.Tree, runTestGit(t, repo, "write-tree"))
+	require.NotContains(t, runTestGit(t, repo, "worktree", "list"), "yawn-squash-")
+	runTestGit(t, repo, "config", "filter.writer.smudge", "cat")
+	result, err := client.SquashCommits(t.Context(), next, base, "squashed", SquashStaged)
+	require.NoError(t, err)
+	require.Equal(t, next.Tree, result.Tree)
+	require.Equal(t, next.Tree, runTestGit(t, repo, "rev-parse", "HEAD^{tree}"))
+	require.Empty(t, runTestGit(t, repo, "status", "--porcelain"))
+}
+
+func TestSquashDoesNotReplaceConcurrentHistory(t *testing.T) {
+	for _, change := range []string{"advance", "switch"} {
+		t.Run(change, func(t *testing.T) {
+			repo, base, client := newSquashRepo(t)
+			snapshot, err := client.SnapshotStaged()
+			require.NoError(t, err)
+			runTestGit(t, repo, "branch", "twin")
+			t.Setenv("YAWN_TEST_REPO", filepath.ToSlash(repo))
+			expected := snapshot.Head
+			branch := "feature"
+			if change == "advance" {
+				expected = runTestGit(t, repo, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "other writer")
+				setSquashHook(t, repo, `git -C "$YAWN_TEST_REPO" update-ref refs/heads/feature `+expected+" "+snapshot.Head)
+			} else {
+				branch = "twin"
+				setSquashHook(t, repo, `git -C "$YAWN_TEST_REPO" switch twin`)
+			}
+			_, err = client.SquashCommits(t.Context(), snapshot, base, "squashed", SquashStaged)
+			require.Error(t, err)
+			require.Equal(t, branch, runTestGit(t, repo, "branch", "--show-current"))
+			require.Equal(t, expected, runTestGit(t, repo, "rev-parse", "feature"))
+			require.Equal(t, snapshot.Head, runTestGit(t, repo, "rev-parse", "twin"))
+			require.Equal(t, snapshot.Tree, runTestGit(t, repo, "write-tree"))
+			require.Equal(t, "second", stringMustRead(t, filepath.Join(repo, "README.md")))
+			require.Empty(t, runTestGit(t, repo, "stash", "list"))
+			require.NotContains(t, runTestGit(t, repo, "worktree", "list"), "yawn-squash-")
+		})
+	}
 }
 
 func newTestRepo(t *testing.T) string {

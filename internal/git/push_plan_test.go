@@ -76,6 +76,24 @@ func TestPushPreviewIncludesMergedCommitsWhenDestinationIsFirstParent(t *testing
 	require.Empty(t, plan.RemoteCommits)
 }
 
+func TestPushPreviewUsesPublishedHistoryDespiteLocalGrafts(t *testing.T) {
+	repo, remote, client := newPushTestRepo(t)
+	other := runTestGit(t, repo, "commit-tree", "HEAD^{tree}", "-p", "master", "-m", "remote work")
+	runTestGit(t, repo, "push", remote, other+":refs/heads/feature")
+	runTestGit(t, repo, "replace", "--graft", "HEAD", other)
+	head := runTestGit(t, repo, "rev-parse", "HEAD")
+	require.NoError(t, os.WriteFile(filepath.Join(repo, ".git", "info", "grafts"), []byte(head+" "+other+"\n"), 0600))
+
+	plan, err := client.PreparePush("git push origin HEAD")
+
+	require.NoError(t, err)
+	require.Len(t, plan.RemoteCommits, 1)
+	require.Contains(t, plan.RemoteCommits[0], "remote work")
+	integrated, err := client.IsAncestor(other, plan.Head)
+	require.NoError(t, err)
+	require.False(t, integrated)
+}
+
 func TestPushOnlyPublishesTheExactBranch(t *testing.T) {
 	repo, remote, client := newPushTestRepo(t)
 	runTestGit(t, repo, "switch", "-c", "heads/review")

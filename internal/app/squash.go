@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -18,7 +17,7 @@ type dirtyAction int
 const (
 	dirtyClean dirtyAction = iota
 	dirtyCancel
-	dirtyStash
+	dirtyKeep
 	dirtyAdd
 )
 
@@ -39,7 +38,7 @@ func (a *App) handleDirtyState(count int) (dirtyAction, error) {
 	}
 	switch ui.AskSquashDirtyAction() {
 	case "s":
-		return dirtyStash, nil
+		return dirtyKeep, nil
 	case "a":
 		return dirtyAdd, nil
 	default:
@@ -64,47 +63,40 @@ func (a *App) squashSetup(snapshot git.StagedSnapshot, baseRef, remote string) (
 			return "", 0, fmt.Errorf("squash: cannot squash on default branch %q of %q", branch, remote)
 		}
 	}
-	base, err = a.GitClient.FindBranchBase(branch, baseRef)
+	base, err = a.GitClient.FindBranchBase(branch, snapshot.Head, baseRef)
 	if err != nil {
 		return
 	}
-	count, err = a.GitClient.GetCommitCountRange(base)
+	count, err = a.GitClient.GetCommitCountRange(base, snapshot.Head)
 	return
 }
 
-func (a *App) commitSquash(ctx context.Context, snapshot git.StagedSnapshot, base string, count int) error {
-	diff, err := a.GitClient.StagedDiff(base)
+func (a *App) squashMessage(ctx context.Context, snapshot git.StagedSnapshot, base string, action dirtyAction) (string, error) {
+	var diff git.Diff
+	var err error
+	if action == dirtyKeep {
+		diff, err = a.GitClient.CommittedDiff(base, snapshot.Head)
+	} else {
+		diff, err = a.GitClient.StagedDiff(base)
+	}
 	if err != nil {
-		return fmt.Errorf("failed to get branch changes: %w", err)
+		return "", fmt.Errorf("failed to get branch changes: %w", err)
 	}
 	if diff.Text == "" {
-		return fmt.Errorf("no branch changes to commit")
+		return "", fmt.Errorf("no branch changes to commit")
 	}
 	if err := a.GitClient.CheckStagedSnapshot(snapshot); err != nil {
-		return err
+		return "", err
 	}
 	aiClient, err := a.newAIClient()
 	if err != nil {
-		return fmt.Errorf("failed to create AI client: %w", err)
+		return "", fmt.Errorf("failed to create AI client: %w", err)
 	}
 	ui.PrintPreGenerationInfo(snapshot.BranchName(), diff.Additions, diff.Deletions, a.Config.GetModelLabel())
-	message, err := a.generate(ctx, aiClient, commitMessage, diff.Text)
-	if err != nil {
-		return err
-	}
-	if err := a.GitClient.CheckStagedSnapshot(snapshot); err != nil {
-		return fmt.Errorf("not squashing: %w", err)
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if count == 1 {
-		return a.GitClient.AmendCommit(message)
-	}
-	return a.GitClient.SquashCommits(ctx, snapshot, base, message)
+	return a.generate(ctx, aiClient, commitMessage, diff.Text)
 }
 
-func (a *App) prepareSquash(ctx context.Context, snapshot *git.StagedSnapshot, base string, count int, action dirtyAction) (err error) {
+func (a *App) prepareSquash(ctx context.Context, snapshot git.StagedSnapshot, base string, count int, action dirtyAction) (result git.SquashResult, err error) {
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer func() {
 		if err == nil {
@@ -112,38 +104,30 @@ func (a *App) prepareSquash(ctx context.Context, snapshot *git.StagedSnapshot, b
 		}
 		stop()
 	}()
-	if err := a.GitClient.CheckStagedSnapshot(*snapshot); err != nil {
-		return err
+	if err := a.GitClient.CheckStagedSnapshot(snapshot); err != nil {
+		return result, err
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return result, err
 	}
-	switch action {
-	case dirtyClean:
-		return a.commitSquash(ctx, *snapshot, base, count)
-	case dirtyAdd:
+	if action == dirtyAdd {
 		ui.PrintInfo("Staging all changes...")
-		if err := a.GitClient.StageChanges(); err != nil {
-			return err
+		snapshot, err = a.GitClient.StageSquash(snapshot)
+		if err != nil {
+			return result, err
 		}
-	case dirtyStash:
-		stash, stashErr := a.GitClient.Stash()
-		if stashErr != nil {
-			return stashErr
-		}
-		defer func() {
-			err = errors.Join(err, a.GitClient.RestoreStash(stash, snapshot.Branch))
-		}()
 	}
-	current, err := a.GitClient.SnapshotStaged()
+	message, err := a.squashMessage(ctx, snapshot, base, action)
 	if err != nil {
-		return err
+		return result, err
 	}
-	if current.Head != snapshot.Head || current.Branch != snapshot.Branch || current.SplitBlocker != "" {
-		return fmt.Errorf("checkout changed while preparing squash")
+	mode := git.SquashStaged
+	if action == dirtyKeep {
+		mode = git.SquashCommitted
+	} else if count == 1 {
+		mode = git.AmendStaged
 	}
-	*snapshot = current
-	return a.commitSquash(ctx, current, base, count)
+	return a.GitClient.SquashCommits(ctx, snapshot, base, message, mode)
 }
 
 func (a *App) RunSquash(ctx context.Context, baseRef string) error {
@@ -183,16 +167,11 @@ func (a *App) RunSquash(ctx context.Context, baseRef string) error {
 	if err := a.ensureAPIKey(); err != nil {
 		return err
 	}
-	parents := base
-	if count == 1 {
-		parents, err = a.GitClient.CommitParents(snapshot.Head)
-		if err != nil {
-			return err
-		}
-	}
-	if err := a.prepareSquash(ctx, &snapshot, base, count, action); err != nil {
+	result, err := a.prepareSquash(ctx, snapshot, base, count, action)
+	if err != nil {
 		return err
 	}
 	ui.PrintSuccess("Successfully committed changes.")
-	return a.pushCommitted(snapshot, pushExpectation{parents: parents, squash: true})
+	snapshot.Tree = result.Tree
+	return a.pushCommitted(snapshot, pushExpectation{head: result.Head, squash: true})
 }

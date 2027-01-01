@@ -19,15 +19,36 @@ type Diff struct {
 }
 
 func stagedDiffArgs(base string, options ...string) []string {
-	args := append([]string{"diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none", "--submodule=short"}, options...)
+	return diffArgs(base, "", options...)
+}
+
+func diffArgs(base, head string, options ...string) []string {
+	args := append([]string{"diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none", "--submodule=short"}, options...)
+	if head == "" {
+		args = append(args, "--cached")
+	}
 	if base != "" {
 		args = append(args, base)
+	}
+	if head != "" {
+		args = append(args, head)
 	}
 	return args
 }
 
 func (c *ExecGitClient) StagedDiff(base string) (Diff, error) {
-	numstat, err := c.runGitCommandRaw(stagedDiffArgs(base, "--numstat", "-z")...)
+	return c.filteredDiff(base, "")
+}
+
+func (c *ExecGitClient) CommittedDiff(base, head string) (Diff, error) {
+	if base == "" || head == "" {
+		return Diff{}, errors.New("missing branch diff revision")
+	}
+	return c.filteredDiff(base, head)
+}
+
+func (c *ExecGitClient) filteredDiff(base, head string) (Diff, error) {
+	numstat, err := c.runGitCommandRaw(diffArgs(base, head, "--numstat", "-z")...)
 	if err != nil || numstat == "" {
 		return Diff{}, err
 	}
@@ -39,14 +60,14 @@ func (c *ExecGitClient) StagedDiff(base string) (Diff, error) {
 		diff.Additions += add
 		diff.Deletions += del
 	}
-	diff.Text, err = c.buildFilteredDiff(entries, base)
+	diff.Text, err = c.buildFilteredDiff(entries, base, head)
 	if err != nil {
 		return Diff{}, err
 	}
 	return diff, nil
 }
 
-func (c *ExecGitClient) diffCategories(entries []numstatEntry, base string) (map[string]fileCategory, error) {
+func (c *ExecGitClient) diffCategories(entries []numstatEntry, base, head string) (map[string]fileCategory, error) {
 	categories := make(map[string]fileCategory)
 	paths := make([]string, len(entries))
 	for i, entry := range entries {
@@ -58,10 +79,13 @@ func (c *ExecGitClient) diffCategories(entries []numstatEntry, base string) (map
 	if err := c.skipConfigFiles(categories, paths); err != nil {
 		return nil, err
 	}
-	head, err := c.runGitCommand("rev-parse", "--verify", "--quiet", "HEAD")
-	var gitErr *GitError
-	if err != nil && (!errors.As(err, &gitErr) || gitErr.ExitCode != 1) {
-		return nil, err
+	if head == "" {
+		var err error
+		head, err = c.runGitCommand("rev-parse", "--verify", "--quiet", "HEAD")
+		var gitErr *GitError
+		if err != nil && (!errors.As(err, &gitErr) || gitErr.ExitCode != 1) {
+			return nil, err
+		}
 	}
 	revisions := []string{}
 	if base != "" {
@@ -76,14 +100,14 @@ func (c *ExecGitClient) diffCategories(entries []numstatEntry, base string) (map
 	return categories, nil
 }
 
-func (c *ExecGitClient) buildFilteredDiff(entries []numstatEntry, base string) (string, error) {
-	categories, err := c.diffCategories(entries, base)
+func (c *ExecGitClient) buildFilteredDiff(entries []numstatEntry, base, head string) (string, error) {
+	categories, err := c.diffCategories(entries, base, head)
 	if err != nil {
 		return "", err
 	}
 	normal := entries[:0]
 	var redacted []classifiedFile
-	args := append([]string{"--no-literal-pathspecs"}, stagedDiffArgs(base)...)
+	args := append([]string{"--no-literal-pathspecs"}, diffArgs(base, head)...)
 	args = append(args, "--")
 	for _, entry := range entries {
 		category := categories[entry.path]
@@ -103,24 +127,27 @@ func (c *ExecGitClient) buildFilteredDiff(entries []numstatEntry, base string) (
 	if len(normal) == 0 {
 		return formatRedactedSummary(redacted), nil
 	}
-	out, truncated, err := c.readLimitedDiff(args)
+	out, err := c.readLimitedDiff(args)
 	if err != nil {
 		return "", err
 	}
-	return summarizeDiff(out, truncated, normal, redacted), nil
+	return summarizeDiff(out, normal, redacted), nil
 }
 
-func summarizeDiff(out string, truncated bool, normal []numstatEntry, redacted []classifiedFile) string {
-	summary := formatRedactedSummary(redacted)
-	if truncated || len(out)+len(summary)+2 > MaxDiffBytes {
-		for _, entry := range normal {
-			redacted = append(redacted, classifiedFile{entry: entry, category: catLarge})
+func summarizeDiff(out string, normal []numstatEntry, redacted []classifiedFile) string {
+	if len(out) <= MaxDiffBytes {
+		out = strings.TrimSuffix(out, "\n")
+		if len(redacted) == 0 {
+			return out
 		}
-		summary = formatRedactedSummary(redacted)
+		if summary := formatRedactedSummary(redacted); len(out)+len(summary)+2 <= MaxDiffBytes {
+			return out + "\n\n" + summary
+		}
 	}
-	if summary == "" {
-		return out
+	for _, entry := range normal {
+		redacted = append(redacted, classifiedFile{entry: entry, category: catLarge})
 	}
+	summary := formatRedactedSummary(redacted)
 	if limit := MaxDiffBytes - len(summary) - 2; len(out) > limit {
 		for limit > 0 && !utf8.RuneStart(out[limit]) {
 			limit--
@@ -130,27 +157,30 @@ func summarizeDiff(out string, truncated bool, normal []numstatEntry, redacted [
 	return out + "\n\n" + summary
 }
 
-func (c *ExecGitClient) readLimitedDiff(args []string) (string, bool, error) {
+func (c *ExecGitClient) readLimitedDiff(args []string) (string, error) {
 	cmd := c.gitCommand(context.Background(), args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return "", false, err
+		return "", err
 	}
 	if err := cmd.Start(); err != nil {
-		return "", false, fmt.Errorf("starting git diff: %w", err)
+		return "", fmt.Errorf("starting git diff: %w", err)
 	}
 	var out strings.Builder
 	_, readErr := io.Copy(&out, io.LimitReader(stdout, MaxDiffBytes+1))
-	truncated := out.Len() > MaxDiffBytes
-	stopped := (truncated || readErr != nil) && cmd.Process.Kill() == nil
+	stopped := false
+	if out.Len() > MaxDiffBytes || readErr != nil {
+		stopped = cmd.Process.Kill() == nil
+		_ = stdout.Close()
+	}
 	waitErr := cmd.Wait()
 	if readErr != nil {
-		return "", false, fmt.Errorf("reading git diff: %w", readErr)
+		return "", fmt.Errorf("reading git diff: %w", readErr)
 	}
 	if waitErr != nil && !stopped {
-		return "", false, fmt.Errorf("failed to read diff: %w: %s", waitErr, strings.TrimSpace(stderr.String()))
+		return "", fmt.Errorf("failed to read diff: %w: %s", waitErr, strings.TrimSpace(stderr.String()))
 	}
-	return strings.TrimSpace(out.String()), truncated, nil
+	return out.String(), nil
 }

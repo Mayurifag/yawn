@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -29,22 +30,20 @@ type GitClient interface {
 	CommitGroups(context.Context, StagedSnapshot, []CommitGroup) (GroupResult, error)
 	HasStagedChanges() (bool, error)
 	StagedDiff(base string) (Diff, error)
+	CommittedDiff(base, head string) (Diff, error)
 	StageChanges() error
+	StageSquash(StagedSnapshot) (StagedSnapshot, error)
 	Commit(message string) error
-	AmendCommit(message string) error
 	ResolvePushTarget(command string) (PushTarget, error)
 	PreparePush(command string) (*PushPlan, error)
-	CommitParents(head string) (string, error)
 	Push(plan *PushPlan, force bool) (string, error)
 	IsAncestor(ancestor, descendant string) (bool, error)
 	HasRemotes() (bool, error)
 	SetRemoteURL(remote, newURL string) error
-	FindBranchBase(branch, baseRef string) (string, error)
+	FindBranchBase(branch, head, baseRef string) (string, error)
 	FindBranchBaseRef(branch string) (string, error)
-	GetCommitCountRange(base string) (int, error)
-	SquashCommits(ctx context.Context, snapshot StagedSnapshot, base, message string) error
-	Stash() (string, error)
-	RestoreStash(stash, branch string) error
+	GetCommitCountRange(base, head string) (int, error)
+	SquashCommits(context.Context, StagedSnapshot, string, string, SquashMode) (SquashResult, error)
 	GetStatusShort() (string, error)
 	RemoteHeadBranch(remote string) (string, error)
 	DefaultBranchCandidates(remote string) ([]string, error)
@@ -77,7 +76,7 @@ func RepositoryRoot() (string, error) {
 	if !inside {
 		return "", ErrNotRepository
 	}
-	return strings.TrimSuffix(root, "\n"), nil
+	return filepath.FromSlash(strings.TrimSuffix(root, "\n")), nil
 }
 
 type GitError struct {
@@ -104,12 +103,12 @@ func (c *ExecGitClient) runGitCommandInput(input string, args ...string) (string
 }
 
 func (c *ExecGitClient) gitCommand(ctx context.Context, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "advice.graftFileDeprecated=false"}, args...)...)
 	if ctx.Done() != nil {
 		cmd.WaitDelay = pipeWaitDelay
 	}
 	cmd.Dir = c.RepoPath
-	cmd.Env = append(os.Environ(), "GIT_PAGER=cat")
+	cmd.Env = append(os.Environ(), "GIT_PAGER=cat", "GIT_NO_REPLACE_OBJECTS=1", "GIT_GRAFT_FILE="+os.DevNull)
 	if c.indexFile != "" {
 		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+c.indexFile)
 	}
@@ -121,7 +120,10 @@ func (c *ExecGitClient) runGitCommandContext(ctx context.Context, input string, 
 	if input != "" {
 		cmd.Stdin = strings.NewReader(input)
 	}
+	return gitOutput(ctx, cmd, args)
+}
 
+func gitOutput(ctx context.Context, cmd *exec.Cmd, args []string) (string, error) {
 	output, err := cmd.Output()
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
@@ -163,14 +165,6 @@ func (c *ExecGitClient) Commit(message string) error {
 	_, err := c.runGitCommand("commit", "-m", message)
 	if err != nil {
 		return fmt.Errorf("failed to commit changes: %w", err)
-	}
-	return nil
-}
-
-func (c *ExecGitClient) AmendCommit(message string) error {
-	_, err := c.runGitCommand("commit", "--amend", "-m", message)
-	if err != nil {
-		return fmt.Errorf("failed to amend commit: %w", err)
 	}
 	return nil
 }
